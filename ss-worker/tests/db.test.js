@@ -14,8 +14,50 @@ import {
   recordStatusToD1,
   recordWeatherEventToD1,
   getStatusHistoryFromD1,
-  getWeatherEventsFromD1
+  getWeatherEventsFromD1,
+  ensureKvTable,
+  atomicListAdd,
+  atomicListRemove,
+  atomicMapSet
 } from '../src/db.js';
+import { createSqliteD1 } from './_sqlite_d1.js';
+import { setSubscriber, getSubscribers } from '../src/subscriptions.js';
+
+test('atomic list/map helpers apply each change in one statement (no lost updates)', async (t) => {
+  const d1 = await createSqliteD1();
+  if (!d1) return t.skip('node:sqlite unavailable');
+  const legacy = createMockKv({ 'dm_subscribers:g1': JSON.stringify(['old']) });
+  const env = { DB: d1, STATUS_KV: legacy };
+  initEnv(env);
+
+  // Two "simultaneous" subscribes: both land, and the legacy KV list is kept.
+  await Promise.all([setSubscriber(env, 'g1', 'a', true), setSubscriber(env, 'g1', 'b', true)]);
+  assert.deepEqual((await getSubscribers(env, 'g1')).sort(), ['a', 'b', 'old']);
+
+  // Idempotent add, then remove.
+  assert.deepEqual(await atomicListAdd(env, 'dm_subscribers:g1', 'a', 500), ['old', 'a', 'b']);
+  assert.deepEqual(await atomicListRemove(env, 'dm_subscribers:g1', 'old'), ['a', 'b']);
+  // The cap holds.
+  assert.deepEqual(await atomicListAdd(env, 'dm_subscribers:g1', 'c', 2), ['a', 'b']);
+
+  assert.deepEqual(await atomicMapSet(env, 'school_subs:g1', '123', 'Centennial'), { 123: 'Centennial' });
+  assert.deepEqual(await atomicMapSet(env, 'school_subs:g1', '456', 'Howard'), { 123: 'Centennial', 456: 'Howard' });
+  assert.deepEqual(await atomicMapSet(env, 'school_subs:g1', '123', null), { 456: 'Howard' });
+});
+
+test('ensureKvTable drops TTL-only rows that lost their expiry, once', async (t) => {
+  const d1 = await createSqliteD1();
+  if (!d1) return t.skip('node:sqlite unavailable');
+  d1._db.exec('CREATE TABLE kv_store (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER)');
+  d1._db.exec("INSERT INTO kv_store VALUES ('context_hook_cooldown:news', '1', NULL)");
+  d1._db.exec("INSERT INTO kv_store VALUES ('context_hook_cooldown:aqi', '1', 99999999999)");
+  d1._db.exec("INSERT INTO kv_store VALUES ('config:1', '{}', NULL)");
+  await ensureKvTable(d1);
+  const keys = d1._db.prepare('SELECT key FROM kv_store ORDER BY key').all().map(r => r.key);
+  assert.deepEqual(keys, ['config:1', 'context_hook_cooldown:aqi']);
+  // Recorded as done, so a copy written later (by anything) is left alone.
+  assert.ok(d1._db.prepare("SELECT 1 FROM kv_migrations WHERE name = 'ttl_repair_v1'").get());
+});
 
 function createMockD1() {
   const store = new Map(); // key -> { value, expires_at }
@@ -247,7 +289,7 @@ test('createD1KvAdapter: respects expiration TTL', async () => {
   assert.equal(active, 'new_val');
 });
 
-test('createD1KvAdapter: falls back to legacy KV and backfills D1', async () => {
+test('createD1KvAdapter: falls back to legacy KV without copying (the copy lost the TTL)', async () => {
   const d1 = createMockD1();
   const fallbackKv = createMockKv({ legacy_item: 'from_kv_store' });
   const adapter = createD1KvAdapter(d1, fallbackKv);
@@ -255,8 +297,34 @@ test('createD1KvAdapter: falls back to legacy KV and backfills D1', async () => 
   const res = await adapter.get('legacy_item');
   assert.equal(res, 'from_kv_store');
 
-  assert.ok(d1._store.has('legacy_item'));
-  assert.equal(d1._store.get('legacy_item').value, 'from_kv_store');
+  // KV's get() can't report the key's expiry, so a copy would never expire.
+  assert.equal(d1._store.has('legacy_item'), false);
+
+  // The next write moves it into D1 for real.
+  await adapter.put('legacy_item', 'new');
+  assert.equal(await adapter.get('legacy_item'), 'new');
+});
+
+test('createD1KvAdapter: list follows the cursor past the first page', async (t) => {
+  const d1 = await createSqliteD1();
+  if (!d1) return t.skip('node:sqlite unavailable');
+  const kvItems = {};
+  for (let i = 0; i < 5; i++) kvItems[`p:kv${i}`] = 'x';
+  const fallbackKv = createMockKv(kvItems);
+  const adapter = createD1KvAdapter(d1, fallbackKv);
+  for (let i = 0; i < 5; i++) await adapter.put(`p:d1_${i}`, 'y');
+
+  const names = new Set();
+  let cursor;
+  let pages = 0;
+  do {
+    const res = await adapter.list({ prefix: 'p:', limit: 2, cursor });
+    for (const k of res.keys) names.add(k.name);
+    cursor = res.list_complete ? undefined : res.cursor;
+    pages++;
+  } while (cursor && pages < 20);
+  assert.equal(names.size, 10, `saw ${[...names].join(',')}`);
+  assert.ok(pages > 1, 'needed more than one page');
 });
 
 test('createD1KvAdapter: delete removes from both D1 and fallback', async () => {

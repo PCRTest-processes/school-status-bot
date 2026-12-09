@@ -8,16 +8,57 @@ function configKey(guildId) {
   return guildId ? `config:${guildId}` : 'config:default';
 }
 
-export async function getConfig(env, guildId = '') {
-  const key = configKey(guildId || env.DISCORD_GUILD_ID);
-  const raw = await env.STATUS_KV.get(key);
-  if (!raw) return {};
-  try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
+// The built-in log channel and staff role are IDs from the bot owner's own
+// server. They used to be filled into *every* server's effective config, so
+// any server that hadn't picked a log channel had its control panel and log
+// lines posted into the owner's server. They now apply to the home server only
+// (DISCORD_GUILD_ID, or the "main server" set on the owner panel).
+const MAIN_GUILD_KEY = 'main_guild_id';
+let mainGuildCache = { at: 0, id: null };
+
+async function isHomeGuild(env, guildId) {
+  if (!guildId) return true; // config:default is the env-configured guild's
+  if (env.DISCORD_GUILD_ID && String(env.DISCORD_GUILD_ID).trim() === guildId) return true;
+  if (Date.now() - mainGuildCache.at > 5 * 60 * 1000) {
+    let id = null;
+    try {
+      const raw = await env.STATUS_KV.get(MAIN_GUILD_KEY);
+      id = raw && raw.trim() ? raw.trim() : null;
+    } catch {}
+    mainGuildCache = { at: Date.now(), id };
   }
+  return mainGuildCache.id === guildId;
+}
+
+// Test hook.
+export function resetHomeGuildCache() {
+  mainGuildCache = { at: 0, id: null };
+}
+
+async function withHomeDefaults(env, guildId, cfg) {
+  if (cfg.log_channel_id && cfg.staff_role_id) return cfg;
+  if (!(await isHomeGuild(env, guildId))) return cfg;
+  return {
+    ...cfg,
+    log_channel_id: cfg.log_channel_id || DEFAULT_LOG_CHANNEL_ID,
+    staff_role_id: cfg.staff_role_id || DEFAULT_STAFF_ROLE_ID
+  };
+}
+
+export async function getConfig(env, guildId = '') {
+  const effectiveId = String(guildId || env.DISCORD_GUILD_ID || '').trim();
+  const key = configKey(effectiveId);
+  const raw = await env.STATUS_KV.get(key);
+  let parsed = {};
+  if (raw) {
+    try {
+      const p = JSON.parse(raw);
+      parsed = p && typeof p === 'object' ? p : {};
+    } catch {
+      parsed = {};
+    }
+  }
+  return withHomeDefaults(env, effectiveId, parsed);
 }
 
 export async function setConfig(env, guildId, next) {
@@ -48,11 +89,11 @@ export async function setConfig(env, guildId, next) {
 
 export function getEffectiveConfig(stored) {
   const next = { ...(stored || {}) };
-  if (!next.staff_role_id) next.staff_role_id = DEFAULT_STAFF_ROLE_ID;
+  // No built-in staff role or log channel here: getConfig supplies those for
+  // the home server only (see withHomeDefaults).
   if (!Array.isArray(next.staff_role_ids)) {
     next.staff_role_ids = next.staff_role_id ? [next.staff_role_id] : [];
   }
-  if (!next.log_channel_id) next.log_channel_id = DEFAULT_LOG_CHANNEL_ID;
   // `ping_role_ids` may be a flat array (legacy format, treated as the
   // "default" category) or an object keyed by alert category:
   // { winter: [...], heat: [...], default: [...] }.

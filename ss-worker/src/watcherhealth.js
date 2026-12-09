@@ -6,13 +6,16 @@
 // Writes are throttled to one per watcher per hour so a persistently broken
 // watcher on the every-minute cron can't drain the KV free-plan write budget;
 // `count` is therefore "distinct failure hours", not raw error count.
+//
+// Returns true when this failure was recorded (the first in its hour), which
+// is also when the owner gets DMed about it.
 
 const WATCHER_ERRORS_KEY = 'watcher_errors';
 const WRITE_THROTTLE_MS = 60 * 60 * 1000;
 
 export async function recordWatcherError(env, name, error) {
   try {
-    if (!env || !env.STATUS_KV || !name) return;
+    if (!env || !env.STATUS_KV || !name) return true;
 
     let data = {};
     try {
@@ -22,7 +25,7 @@ export async function recordWatcherError(env, name, error) {
 
     const now = Date.now();
     const entry = data[name] && typeof data[name] === 'object' ? data[name] : { count: 0, last: 0 };
-    if (now - Number(entry.last || 0) < WRITE_THROTTLE_MS) return;
+    if (now - Number(entry.last || 0) < WRITE_THROTTLE_MS) return false;
 
     data[name] = {
       count: Number(entry.count || 0) + 1,
@@ -30,7 +33,10 @@ export async function recordWatcherError(env, name, error) {
       msg: String((error && error.message) || error || '').slice(0, 120)
     };
     await env.STATUS_KV.put(WATCHER_ERRORS_KEY, JSON.stringify(data));
-  } catch {}
+    return true;
+  } catch {
+    return true;
+  }
 }
 
 export async function getWatcherErrors(env) {

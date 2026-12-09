@@ -4,6 +4,7 @@
 // school and would otherwise miss a low-key no-ping notice.
 
 import { discordFetch } from './discord.js';
+import { atomicMapSet } from './db.js';
 
 const MAX_SUBSCRIPTIONS = 500;
 export const MAX_SCHOOL_NAME_LENGTH = 80;
@@ -31,7 +32,11 @@ export async function setSchoolSubscription(env, guildId, userId, schoolName) {
   if (!(userId in subs) && Object.keys(subs).length >= MAX_SUBSCRIPTIONS) {
     return { ok: false, full: true };
   }
-  subs[userId] = String(schoolName).slice(0, MAX_SCHOOL_NAME_LENGTH);
+  const name = String(schoolName).slice(0, MAX_SCHOOL_NAME_LENGTH);
+  // One SQL statement with D1 bound, so concurrent /myschool calls can't
+  // overwrite each other's entries (see atomicMapSet).
+  if (await atomicMapSet(env, subsKey(guildId), userId, name)) return { ok: true, full: false };
+  subs[userId] = name;
   await env.STATUS_KV.put(subsKey(guildId), JSON.stringify(subs));
   return { ok: true, full: false };
 }
@@ -41,6 +46,7 @@ export async function clearSchoolSubscription(env, guildId, userId) {
   const subs = await getSchoolSubscriptions(env, guildId);
   if (!(userId in subs)) return null;
   const removed = subs[userId];
+  if (await atomicMapSet(env, subsKey(guildId), userId, null)) return removed;
   delete subs[userId];
   await env.STATUS_KV.put(subsKey(guildId), JSON.stringify(subs));
   return removed;

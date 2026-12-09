@@ -1,8 +1,8 @@
 // Worker entry point: HTTP routing (health check, signed Discord interactions,
 // manual trigger) and the cron-driven scheduled check.
 
-import { MANUAL_TRIGGER_HEADER } from './constants.js';
 import { jsonResponse, verifyDiscordRequest, dmOwner } from './discord.js';
+import { getRequestToken, tokenMatches, isGreeterAuthorized } from './auth.js';
 import { getConfig } from './config.js';
 import { handleInteraction } from './interactions.js';
 import { doCheckAndPost } from './check.js';
@@ -39,27 +39,73 @@ import { processAlertQueueBatch } from './queue.js';
 import { SCREENSHOT_CACHE_KEY, captureStatusPageScreenshot } from './screenshot.js';
 import { recordAnalyticsEvent } from './analytics.js';
 
-function getManualTriggerToken(request) {
-  const auth = request.headers.get('authorization') || '';
-  if (auth.toLowerCase().startsWith('bearer ')) {
-    return auth.slice(7).trim();
-  }
-
-  const headerToken = request.headers.get(MANUAL_TRIGGER_HEADER);
-  return headerToken ? headerToken.trim() : '';
-}
-
 function validateManualTrigger(request, env) {
   if (!env.MANUAL_TRIGGER_TOKEN) {
     return new Response('Manual trigger disabled: MANUAL_TRIGGER_TOKEN is not configured.', { status: 403 });
   }
 
-  const providedToken = getManualTriggerToken(request);
-  if (!providedToken || providedToken !== env.MANUAL_TRIGGER_TOKEN) {
+  if (!tokenMatches(getRequestToken(request), env.MANUAL_TRIGGER_TOKEN)) {
     return new Response('Forbidden', { status: 403 });
   }
 
   return null;
+}
+
+// The public status page is unauthenticated, so a failure there must not turn
+// every visit into an owner DM. One DM per hour per failure streak.
+const STATUS_PAGE_DM_KEY = 'statuspage_error_dm';
+const STATUS_PAGE_DM_TTL_SECONDS = 3600;
+let statusPageDmAt = 0;
+
+async function dmOwnerAboutStatusPage(env, e) {
+  const now = Date.now();
+  if (now - statusPageDmAt < STATUS_PAGE_DM_TTL_SECONDS * 1000) return;
+  statusPageDmAt = now;
+  try {
+    if (env.STATUS_KV) {
+      if (await env.STATUS_KV.get(STATUS_PAGE_DM_KEY)) return;
+      await env.STATUS_KV.put(STATUS_PAGE_DM_KEY, '1', { expirationTtl: STATUS_PAGE_DM_TTL_SECONDS });
+    }
+  } catch {}
+  await dmOwner(env, `🚨 **Status page error:** ${e && e.message ? e.message : e}`);
+}
+
+// Discord rejects an embed whose title passes 256 or description passes 4,096
+// characters, which used to lose the whole forwarded post.
+function clampStr(text, limit) {
+  const s = String(text || '');
+  return s.length <= limit ? s : `${s.slice(0, limit - 1).trimEnd()}…`;
+}
+
+function httpUrlOrNull(value) {
+  if (typeof value !== 'string') return null;
+  try {
+    const u = new URL(value.trim());
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+// Cloudflare Email Routing hands the Worker anything sent to the routed
+// address, so a sender check is the only thing standing between a stranger's
+// email and a post in every server. Default: HCPSS's own domains; add more
+// (e.g. the owner's forwarding address) in EMAIL_ALLOWED_SENDERS as a comma
+// list of addresses or @domains.
+const DEFAULT_EMAIL_DOMAINS = ['hcpss.org', 'schoolmessenger.com'];
+
+export function isAllowedEmailSender(from, env = {}, authResults = '') {
+  const addr = String(from || '').trim().toLowerCase();
+  const at = addr.lastIndexOf('@');
+  if (at < 1) return false;
+  // A sender that failed DMARC is a forged From address.
+  if (/\bdmarc=fail\b/i.test(String(authResults || ''))) return false;
+  const domain = addr.slice(at + 1);
+  const extra = String(env.EMAIL_ALLOWED_SENDERS || '')
+    .split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+  const domains = [...DEFAULT_EMAIL_DOMAINS, ...extra.filter(x => x.startsWith('@')).map(x => x.slice(1))];
+  if (extra.includes(addr)) return true;
+  return domains.some(d => domain === d || domain.endsWith(`.${d}`));
 }
 
 export default {
@@ -74,7 +120,7 @@ export default {
           return await statusPageResponse(env);
         } catch (e) {
           console.error('Status page failed:', e);
-          await dmOwner(env, `🚨 **Status page error:** ${e && e.message ? e.message : e}`);
+          await dmOwnerAboutStatusPage(env, e);
           return new Response('Status page unavailable.', { status: 500 });
         }
       }
@@ -86,9 +132,9 @@ export default {
       }
       if (url.pathname === '/api/status' || url.pathname === '/status.json') {
         try {
-          const { getStatusCards, determineStatusKey } = await import('./scraper.js');
+          const { getStatusCards, determineStatusKey, statusDateInfo, alertCardOf } = await import('./scraper.js');
           const { formatYmdNY } = await import('./timeutil.js');
-          const { getABDay, formatABDayLine } = await import('./abday.js');
+          const { getABDay, formatABDayLine, getClosureDates } = await import('./abday.js');
           const { getDistrictMeta, getDistrictStatuses, DISTRICT_STATUS_LABELS } = await import('./districts.js');
 
           const district = (url.searchParams.get('district') || 'hcpss').toLowerCase();
@@ -98,9 +144,15 @@ export default {
           const todayYmd = formatYmdNY(now);
 
           if (district !== 'hcpss') {
+            const meta = getDistrictMeta(district);
+            if (!meta) {
+              return new Response(JSON.stringify({ ok: false, error: `Unknown district: ${district}` }), {
+                status: 404,
+                headers: { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' }
+              });
+            }
             const distStatuses = await getDistrictStatuses(env);
             const dist = distStatuses.find(d => d.id === district);
-            const meta = getDistrictMeta(district);
             const statusKey = dist?.status || 'none';
             const statusText = dist?.detail || DISTRICT_STATUS_LABELS[dist?.status] || 'No announcement';
 
@@ -136,8 +188,11 @@ export default {
           // Scraped cards are { date, title, body } — they carry no statusKey or
           // status field, so reading those always reported Normal Operations,
           // even on a closure day. Classify them the same way the posts do.
-          const activeCard = cards.find(c => c && c.title && !/normal operations/i.test(c.title)) || cards[0] || null;
-          const abDay = getABDay(todayYmd);
+          const activeCard = alertCardOf(cards);
+          // Snow days freeze the rotation, so the API must read the same
+          // closure days the Discord post does or the two disagree.
+          const abDay = getABDay(todayYmd, await getClosureDates(env));
+          const cardDate = activeCard && activeCard.date ? statusDateInfo(activeCard.date, now) : null;
 
           const payload = {
             ok: true,
@@ -145,7 +200,8 @@ export default {
             districtName: 'Howard County Public Schools (HCPSS)',
             status: determineStatusKey(cards),
             statusText: (activeCard && activeCard.title) || 'Normal Operations',
-            date: activeCard?.date || todayYmd,
+            date: cardDate ? cardDate.ymd : todayYmd,
+            dateText: (activeCard && activeCard.date) || '',
             abDay: abDay || null,
             abDayLine: formatABDayLine(abDay) || 'No A/B day scheduled today',
             timestamp: now.toISOString(),
@@ -258,11 +314,11 @@ export default {
       }
       
       if (url.pathname === '/api/config') {
+        // Only the greeter bot may read a server's settings.
+        if (!isGreeterAuthorized(request, env)) return new Response('Forbidden', { status: 403 });
         const guildId = url.searchParams.get('guild_id');
         if (!guildId || !env.STATUS_KV) return new Response('Bad Request', { status: 400 });
         try {
-
-          
           const rawJoinLogs = await env.STATUS_KV.get(`joinlogs_config:${guildId}`);
           const joinlogs = rawJoinLogs ? JSON.parse(rawJoinLogs) : null;
           // The greeter reads a few top-level config fields (music channel/VC and
@@ -279,6 +335,7 @@ export default {
       }
 
       if (url.pathname === '/api/temp_dj') {
+        if (!isGreeterAuthorized(request, env)) return new Response('Forbidden', { status: 403 });
         const guildId = url.searchParams.get('guild_id');
         const userId = url.searchParams.get('user_id');
         if (!guildId || !userId || !env.STATUS_KV) return new Response('Bad Request', { status: 400 });
@@ -319,8 +376,7 @@ export default {
       if (!env.NWS_HOOK_SECRET) {
         return new Response('Push hooks disabled: NWS_HOOK_SECRET is not configured.', { status: 403 });
       }
-      const provided = getManualTriggerToken(request);
-      if (!provided || provided !== env.NWS_HOOK_SECRET) {
+      if (!tokenMatches(getRequestToken(request), env.NWS_HOOK_SECRET)) {
         return new Response('Forbidden', { status: 403 });
       }
     }
@@ -336,6 +392,8 @@ export default {
     // inside the GET branch behind a `method === 'POST'` check, so it could
     // never match and every music-bot log line was dropped with a 403.
     if (url.pathname === '/api/log') {
+      // Anyone could write fake lines into any server's System Logs here.
+      if (!isGreeterAuthorized(request, env)) return new Response('Forbidden', { status: 403 });
       try {
         const body = await request.json();
         if (body && body.guild_id && body.message) {
@@ -355,6 +413,9 @@ export default {
       }
 
       // Verify the token
+      if (!/^\d{5,25}$/.test(guildId) || !/^[0-9a-f]{32}$/.test(token)) {
+        return new Response('Invalid or revoked webhook token', { status: 401 });
+      }
       const channelId = await env.STATUS_KV.get(`social_hook:${guildId}:${token}`);
       if (!channelId) {
         return new Response('Invalid or revoked webhook token', { status: 401 });
@@ -377,10 +438,10 @@ export default {
         // Apify webhook — fetch actual scraped posts from the dataset
         const datasetId = payload.resource.defaultDatasetId;
         try {
-          const dataResp = await fetch(`https://api.apify.com/v2/datasets/${datasetId}/items?clean=true&limit=5`);
+          const dataResp = await fetch(`https://api.apify.com/v2/datasets/${encodeURIComponent(String(datasetId))}/items?clean=true&limit=5`);
           if (dataResp.ok) {
             const items = await dataResp.json();
-            for (const item of items) {
+            for (const item of Array.isArray(items) ? items : []) {
               // Facebook Posts Scraper returns video/reel data with these fields:
               // - thumbnail / image.uri / preferred_thumbnail.image.uri -> the image
               // - canonical_uri_with_fallback / url / permalink_url -> the link
@@ -437,20 +498,19 @@ export default {
       for (const { text, author, postUrl, image, isVideo } of posts) {
         const typeLabel = isVideo ? '🎬 New Video from' : '📢 New Post from';
         const embed = {
-          title: author ? `${typeLabel} ${author}` : '📢 New Social Media Post',
-          description: text || '',
-          url: postUrl || null,
+          title: clampStr(author ? `${typeLabel} ${author}` : '📢 New Social Media Post', 256),
+          description: clampStr(text, 4096),
+          url: httpUrlOrNull(postUrl),
           color: 0x4267B2, // Facebook blue
           timestamp: new Date().toISOString(),
           footer: { text: isVideo ? 'Facebook Video' : 'Facebook Post' }
         };
-        if (image && typeof image === 'string' && image.startsWith('http')) {
-          embed.image = { url: image };
-        }
+        const imageUrl = httpUrlOrNull(image);
+        if (imageUrl) embed.image = { url: imageUrl };
         const postResp = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
           method: 'POST',
           headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ embeds: [embed] })
+          body: JSON.stringify({ embeds: [embed], allowed_mentions: { parse: [] } })
         });
         if (postResp.ok) posted++;
       }
@@ -678,11 +738,11 @@ export default {
         ['legacyjoinlogs', () => checkLegacyJoinLogs(env)],
         ['stormrefresh', () => maybeRefreshStormEmbeds(env)],
         ['decisionwatch', () => maybeUpdateDecisionWatch(env)],
-        ['decisionwatch', () => maybeCleanupDecisionWatch(env)],
+        ['decisionwatch-cleanup', () => maybeCleanupDecisionWatch(env)],
         ['outlookaccuracy', () => maybeTrackOutlookAccuracy(env)],
         ['aqi', () => maybeSendAqiAlerts(env)],
         ['weatheralerts', () => maybeSendWeatherAlertNotices(env)],
-        ['weatheralerts', () => maybeCleanupExpiredAlertNotices(env)],
+        ['weatheralerts-cleanup', () => maybeCleanupExpiredAlertNotices(env)],
         ['recap', () => maybeSendYearRecap(env)],
         ['cleanup', () => maybeCleanupDepartedGuilds(env)],
         ['serverwatch', () => maybeWatchServerMembership(env)],
@@ -696,9 +756,11 @@ export default {
         } catch (e) {
           console.error(`${name} run failed`, e);
           logActionError(`Watcher "${name}" threw: ${e && e.message ? e.message : e}`);
-          await recordWatcherError(env, name, e);
-          // Code errors go to the owner via DM, not to a server's control panel channel.
-          await dmOwner(
+          // Code errors go to the owner via DM, not to a server's control panel
+          // channel — at most once an hour per watcher (the same throttle as the
+          // error counter), or a watcher that keeps throwing DMs every minute.
+          const recorded = await recordWatcherError(env, name, e);
+          if (recorded) await dmOwner(
             env,
             `🚨 **Watcher code error — \`${name}\` threw:**\n\`\`\`\n${(e && e.message) || String(e)}\n\`\`\``
           );
@@ -716,7 +778,15 @@ export default {
     initEnv(env);
     try {
       const subject = (message.headers && message.headers.get('subject')) || 'HCPSS School Notice';
-      const from = message.from || 'unknown';
+      const from = message.from || '';
+      const authResults = (message.headers && message.headers.get('authentication-results')) || '';
+      if (!isAllowedEmailSender(from, env, authResults)) {
+        logActionError(`Inbound email from a sender not on the allow list was ignored.`);
+        if (typeof message.setReject === 'function') {
+          try { message.setReject('Sender not allowed'); } catch {}
+        }
+        return;
+      }
       const messageId = (message.headers && message.headers.get('message-id')) || `cf_email_${Date.now()}`;
 
       let bodyText = '';
@@ -731,7 +801,8 @@ export default {
       }
 
       if (!bodyText) {
-        bodyText = `School notification received from ${from}.\nSubject: ${subject}`;
+        // Never publish the sender's address: the subject is the notice.
+        bodyText = `School notification received.\nSubject: ${subject}`;
       }
 
       const payload = {

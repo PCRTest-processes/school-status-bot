@@ -7,7 +7,7 @@ import { getStatusCards, determineStatusKey, cleanBody, HCPSS_URL } from './scra
 import { getCachedWeatherAlerts } from './weather.js';
 import { getStatusHistory } from './history.js';
 import { formatCheckedAt, formatYmdNY } from './timeutil.js';
-import { getABDay, closureDatesFromHistory } from './abday.js';
+import { getABDay, getClosureDates } from './abday.js';
 import { getDistrictStatuses, HCPSS_COUNTY, DISTRICT_STATUS_LABELS } from './districts.js';
 import { getBgeOutages, getCountyOutage, outagePercent, formatOutageLine } from './outages.js';
 import { computeClosureOutlook, OUTLOOK_LEVELS } from './outlook.js';
@@ -216,7 +216,7 @@ export async function statusPageResponse(env) {
     getBgeOutages(env).catch(() => null)
   ]);
 
-  const abDay = getABDay(formatYmdNY(now), closureDatesFromHistory(history));
+  const abDay = getABDay(formatYmdNY(now), await getClosureDates(env, history));
   const hcpssOutage = getCountyOutage(outageSummary, HCPSS_COUNTY);
   const outagePct = outagePercent(hcpssOutage);
   const outageLine = hcpssOutage && hcpssOutage.out > 0 ? formatOutageLine(outageSummary, HCPSS_COUNTY) : '';

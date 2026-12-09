@@ -1,6 +1,8 @@
 // Full-school-year status history stored in KV under `status_history`.
 // Entries: { timestamp, status, date, status_key } — status_key was added when the
 // cap grew from 10 to HISTORY_LIMIT, so older entries may not have it.
+import { formatYmdNY } from './timeutil.js';
+
 export const HISTORY_LIMIT = 200;
 
 export const INCIDENT_KEYS = [
@@ -34,6 +36,21 @@ export function schoolYearLabel(now = new Date()) {
   return `${start}-${String((start + 1) % 100).padStart(2, '0')}`;
 }
 
+// History records every change to the status *text*. An entry that only
+// re-words the one recorded just before it (same status, same date) is the
+// same incident, so counting raw entries counted one closure several times
+// whenever HCPSS edited its wording. History is newest-first. Pure.
+export function isSameIncident(a, b) {
+  if (!a || !b || !a.status_key || a.status_key !== b.status_key) return false;
+  if (String(a.date || '') !== String(b.date || '')) return false;
+  return formatYmdNY(new Date(Number(a.timestamp) || 0)) === formatYmdNY(new Date(Number(b.timestamp) || 0));
+}
+
+export function distinctIncidents(history) {
+  const list = Array.isArray(history) ? history : [];
+  return list.filter((h, i) => h && !isSameIncident(h, list[i + 1]));
+}
+
 // Computes per-status incident counts for the current school year from history
 // entries, plus the most recent incident of any kind. Entries without a
 // status_key (recorded before the field existed) are skipped.
@@ -43,7 +60,7 @@ export function computeIncidentStats(history, now = new Date()) {
   for (const k of INCIDENT_KEYS) year[k] = 0;
 
   let lastIncident = null;
-  for (const h of Array.isArray(history) ? history : []) {
+  for (const h of distinctIncidents(history)) {
     const key = h && h.status_key;
     if (!key || key === 'normal_operations') continue;
     if (!lastIncident || h.timestamp > lastIncident.timestamp) lastIncident = h;
@@ -63,7 +80,7 @@ export function computeIncidentStats(history, now = new Date()) {
 // still retained, keyed by school-year label.
 export function computeYearlyIncidents(history) {
   const yearly = {};
-  for (const h of Array.isArray(history) ? history : []) {
+  for (const h of distinctIncidents(history)) {
     const key = h && h.status_key;
     if (!key || key === 'normal_operations' || !INCIDENT_KEYS.includes(key)) continue;
     const label = schoolYearLabel(new Date(h.timestamp));
@@ -148,6 +165,15 @@ export async function getStatusHistory(env, districtId = '') {
 // HCPSS one (district history skips the global all-time `status_stats` counters).
 export async function trackStatusHistory(env, currentStatus, primaryDate, statusKey = '', districtId = '') {
   const history = await getStatusHistory(env, districtId);
+  // Every text change is recorded, but only a new *status* is a new incident:
+  // HCPSS editing the wording of the same closure used to count it again in
+  // /stats and the yearly recap. Same status on a different date (a second
+  // closure day) is still a new one.
+  const isNewIncident = !isSameIncident(history[0], {
+    status_key: statusKey || '',
+    date: primaryDate,
+    timestamp: Date.now()
+  });
 
   history.unshift({
     timestamp: Date.now(),
@@ -175,7 +201,7 @@ export async function trackStatusHistory(env, currentStatus, primaryDate, status
   }
 
   // Increment the all-time and per-school-year operating status counters
-  if (statusKey && statusKey !== 'normal_operations') {
+  if (statusKey && statusKey !== 'normal_operations' && isNewIncident) {
     if (!districtId || districtId === 'hcpss') {
       try {
         let stats = {};

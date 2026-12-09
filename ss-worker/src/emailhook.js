@@ -19,40 +19,186 @@ import { recordAnalyticsEvent } from './analytics.js';
 // worker ack was lost, so a week of memory is plenty.
 const SEEN_TTL_SECONDS = 7 * 24 * 60 * 60;
 
+// --- A small MIME reader ---
+//
+// The old extractor treated every line starting with "--" as a part boundary
+// (so a "-- " signature, or "--- Original message ---", ate the text after
+// it), never decoded base64 or quoted-printable (so most real school emails
+// posted as gibberish like "Q2xvc2Vk…" or "=E2=80=99"), and kept every part,
+// posting the plain-text and HTML copies of the same email back to back. This
+// follows the declared boundaries, decodes each part, and keeps one: the plain
+// text if there is one, else the HTML converted to text.
+
+function splitHeadersAndBody(raw) {
+  const m = /\r?\n\r?\n/.exec(raw);
+  if (!m) return { headerText: '', body: raw };
+  return { headerText: raw.slice(0, m.index), body: raw.slice(m.index + m[0].length) };
+}
+
+function parseHeaders(headerText) {
+  const headers = {};
+  const unfolded = headerText.replace(/\r?\n[ \t]+/g, ' ');
+  for (const line of unfolded.split(/\r?\n/)) {
+    const i = line.indexOf(':');
+    if (i <= 0) continue;
+    headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+  }
+  return headers;
+}
+
+function headerParam(value, name) {
+  const m = new RegExp(`${name}\\s*=\\s*(?:"([^"]*)"|([^;\\s]+))`, 'i').exec(String(value || ''));
+  return m ? (m[1] !== undefined ? m[1] : m[2]) : '';
+}
+
+function bytesToText(bytes, charset) {
+  try {
+    return new TextDecoder(charset || 'utf-8', { fatal: false }).decode(bytes);
+  } catch {
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+}
+
+export function decodeQuotedPrintable(text, charset = 'utf-8') {
+  const s = String(text || '').replace(/=\r?\n/g, '');
+  const bytes = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === '=' && /^[0-9A-Fa-f]{2}$/.test(s.slice(i + 1, i + 3))) {
+      bytes.push(parseInt(s.slice(i + 1, i + 3), 16));
+      i += 2;
+    } else {
+      for (const b of new TextEncoder().encode(c)) bytes.push(b);
+    }
+  }
+  return bytesToText(new Uint8Array(bytes), charset);
+}
+
+function decodeBase64(text, charset = 'utf-8') {
+  try {
+    const bin = atob(String(text || '').replace(/[^A-Za-z0-9+/=]/g, ''));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytesToText(bytes, charset);
+  } catch {
+    return '';
+  }
+}
+
+function decodeTransfer(body, encoding, charset) {
+  const enc = String(encoding || '').toLowerCase();
+  if (enc === 'base64') return decodeBase64(body, charset);
+  if (enc === 'quoted-printable') return decodeQuotedPrintable(body, charset);
+  return body;
+}
+
+export function htmlToText(html) {
+  return String(html || '')
+    .replace(/<(style|script|head)[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '• ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)));
+}
+
+function tidyText(text) {
+  return String(text || '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n').map(l => l.replace(/[ \t]+/g, ' ').trimEnd()).join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+// Splits a multipart body on its boundary. A part boundary is a line that is
+// exactly "--<boundary>" (or "--<boundary>--" to close): anything else that
+// merely starts with "--" is text.
+function splitMultipart(body, boundary) {
+  const lines = body.split(/\r?\n/);
+  const open = `--${boundary}`;
+  const close = `--${boundary}--`;
+  const parts = [];
+  let current = null;
+  for (const line of lines) {
+    const t = line.trimEnd();
+    if (t === open) {
+      if (current) parts.push(current.join('\n'));
+      current = [];
+      continue;
+    }
+    if (t === close) {
+      if (current) parts.push(current.join('\n'));
+      current = null;
+      break;
+    }
+    if (current) current.push(line);
+  }
+  if (current) parts.push(current.join('\n'));
+  return parts;
+}
+
+// Collects every leaf part as { type, text }. `depth` caps nesting.
+function collectParts(headers, body, out, depth = 0) {
+  if (depth > 5) return;
+  const ctype = String(headers['content-type'] || 'text/plain').toLowerCase();
+  let boundary = ctype.startsWith('multipart/') ? headerParam(headers['content-type'], 'boundary') : '';
+  // Some senders omit the Content-Type header on the top part; a body that
+  // opens with a "--marker" line is still multipart.
+  if (!boundary) {
+    const first = body.split(/\r?\n/).find(l => l.trim());
+    const m = first ? /^--([^\s-][^\s]*?)\s*$/.exec(first.trim()) : null;
+    if (m && !ctype.startsWith('text/html')) boundary = m[1];
+  }
+  if (boundary) {
+    for (const part of splitMultipart(body, boundary)) {
+      const { headerText, body: partBody } = splitHeadersAndBody(part.replace(/^\r?\n/, ''));
+      collectParts(parseHeaders(headerText), partBody, out, depth + 1);
+    }
+    return;
+  }
+  if (/^attachment/i.test(String(headers['content-disposition'] || ''))) return;
+  const charset = headerParam(headers['content-type'], 'charset') || 'utf-8';
+  const text = decodeTransfer(body, headers['content-transfer-encoding'], charset);
+  out.push({ type: ctype.split(';')[0].trim(), text });
+}
+
 /**
- * Extracts plain text from raw RFC 822 email content, stripping MIME boundaries
- * and metadata headers.
+ * Extracts plain text from raw RFC 822 email content: decodes the transfer
+ * encoding and keeps a single part (plain text preferred, else HTML as text).
  *
  * @param {string} raw - Raw email message text
  * @returns {string} Clean plain text body
  */
 export function extractEmailBodyFromRaw(raw) {
   if (!raw || typeof raw !== 'string') return '';
+  const { headerText, body } = splitHeadersAndBody(raw);
+  if (!headerText) return tidyText(raw);
+  const parts = [];
+  collectParts(parseHeaders(headerText), body, parts);
+  const plain = parts.find(p => p.type === 'text/plain' && p.text.trim());
+  if (plain) return tidyText(plain.text);
+  const html = parts.find(p => p.type === 'text/html' && p.text.trim());
+  if (html) return tidyText(htmlToText(html.text));
+  return '';
+}
 
-  const parts = raw.split(/\r?\n\r?\n/);
-  if (parts.length < 2) return raw.trim();
-
-  const bodyContent = parts.slice(1).join('\n\n');
-  const lines = bodyContent.split(/\r?\n/);
-  const cleanLines = [];
-  let inHeader = false;
-
-  for (const line of lines) {
-    if (line.startsWith('--')) {
-      inHeader = true;
-      continue;
-    }
-    if (inHeader) {
-      if (!line.trim()) {
-        inHeader = false;
-      }
-      continue;
-    }
-    cleanLines.push(line);
-  }
-
-  const result = cleanLines.join('\n').trim();
-  return result.replace(/<[^>]+>/g, ' ').replace(/\s{2,}/g, ' ').trim();
+// A server scoped to one school gets emails that name that school, or that
+// are explicitly for every school. The old test also let through anything
+// containing "district" or "hcpss" — which is nearly every HCPSS email (the
+// footer alone says "Howard County Public School System"), so the filter
+// filtered nothing. Pure; exported for tests.
+export function emailMatchesSchoolFilter(filter, subject, body) {
+  const f = String(filter || '').trim().toLowerCase();
+  if (!f) return true;
+  const content = `${subject || ''} ${body || ''}`.toLowerCase();
+  if (content.includes(f)) return true;
+  return /\b(all|every) (hcpss |howard county |county )?(public )?schools\b|\bsystem-?wide\b|\ball students\b/.test(content);
 }
 
 function clamp(text, limit) {
@@ -134,12 +280,8 @@ export async function handleEmailHook(env, payload) {
       if (cfg.primary_district && cfg.primary_district !== 'hcpss') continue;
 
       // School-level filter (e.g. if guild is scoped to Centennial and email is specific to another school)
-      if (cfg.school_filter && typeof cfg.school_filter === 'string') {
-        const filter = cfg.school_filter.trim().toLowerCase();
-        const content = `${subject} ${body}`.toLowerCase();
-        if (!content.includes(filter) && !content.includes('all schools') && !content.includes('district') && !content.includes('hcpss')) {
-          continue;
-        }
+      if (cfg.school_filter && typeof cfg.school_filter === 'string' && !emailMatchesSchoolFilter(cfg.school_filter, subject, body)) {
+        continue;
       }
 
       const useAi = cfg.toggle_ai_summary !== false;

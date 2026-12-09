@@ -45,7 +45,9 @@ function guildKeys(guildId) {
     // Legacy join-logs scan state (greeter.js): the processed set is a list
     // of member user IDs, so it has to go with the rest.
     `joinlogs_legacy_done_v3:${guildId}`,
-    `joinlogs_processed_v3:${guildId}`
+    `joinlogs_processed_v3:${guildId}`,
+    // Owner-set panel tab visibility for this server.
+    `disabled_panel_tabs:${guildId}`
   ];
 }
 
@@ -56,8 +58,38 @@ function guildPrefixes(guildId) {
     `greeted:${guildId}:`,
     `dank_applied:${guildId}:`,
     `staffapp_applied:${guildId}:`,
-    `social_hook:${guildId}:`
+    `social_hook:${guildId}:`,
+    // Members' /setupclasses schedules (personal data).
+    `class_schedule:${guildId}:`
   ];
+}
+
+// The email archive (D1) and its search index (Vectorize) hold a copy of
+// every email posted to the server, keyed by guild. KV-only purging left both
+// behind, against the Privacy Policy's promise. Never throws.
+export async function purgeGuildArchive(env, guildId) {
+  if (!env || !env.DB || !guildId) return { emails: 0 };
+  let ids = [];
+  try {
+    const res = await env.DB.prepare('SELECT id FROM emails WHERE guild_id = ?').bind(String(guildId)).all();
+    ids = (res && Array.isArray(res.results) ? res.results : []).map(r => String(r.id));
+  } catch {
+    return { emails: 0 };
+  }
+  if (ids.length && env.VECTORIZE && typeof env.VECTORIZE.deleteByIds === 'function') {
+    const vectorIds = ids.map(id => `email:${guildId}:${id}`);
+    for (let i = 0; i < vectorIds.length; i += 100) {
+      try { await env.VECTORIZE.deleteByIds(vectorIds.slice(i, i + 100)); } catch (e) {
+        console.error('Vectorize purge failed:', e);
+      }
+    }
+  }
+  try {
+    await env.DB.prepare('DELETE FROM emails WHERE guild_id = ?').bind(String(guildId)).run();
+  } catch (e) {
+    console.error('Email archive purge failed:', e);
+  }
+  return { emails: ids.length };
 }
 
 // Returns 'in', 'out', or 'unknown'. Only a definitive 404 Unknown Guild
@@ -87,6 +119,8 @@ export async function purgeGuildData(env, guildId) {
 
   // A departed guild has no business staying on the owner blocklist.
   await removeFromBlocklist(env, guildId);
+
+  await purgeGuildArchive(env, guildId);
 
   for (const prefix of guildPrefixes(guildId)) {
     let cursor = undefined;

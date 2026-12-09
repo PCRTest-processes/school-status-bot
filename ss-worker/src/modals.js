@@ -381,6 +381,11 @@ export async function handleModalSubmit(body, env, ctx, guildId) {
 
   // Handle denial-reason modal: staff denied a request and supplied a reason.
   if (body.data && typeof body.data.custom_id === 'string' && body.data.custom_id.startsWith('modal_annreq_deny_')) {
+    // Reviewing requests is a staff action; anyone who could see the request
+    // channel used to be able to deny (and DM) on staff's behalf.
+    if (!(await canUseCommands(body.member, env, guildId))) {
+      return interactionResponse({ content: '❌ Only staff can review announcement requests.', flags: EPHEMERAL_FLAG });
+    }
     const targetUserId = body.data.custom_id.replace('modal_annreq_deny_', '');
     const reason = getModalInputValue(body, 'input_deny_reason').trim();
 
@@ -437,16 +442,34 @@ export async function handleModalSubmit(body, env, ctx, guildId) {
   }
 
   if (body.data && body.data.custom_id === 'modal_music_song') {
-    const link = getModalInputValue(body, 'input_music_link').trim();
+    const rawLink = getModalInputValue(body, 'input_music_link').trim();
     const invokerId = getInvokerId(body);
     const channelId = body.channel_id;
+
+    // The link is pasted into a message the bot posts, so it was a way to make
+    // the bot ping @everyone or smuggle extra text into the bridge command.
+    // Only a single http(s) URL is accepted, and the post never pings.
+    let link = '';
+    try {
+      const u = new URL(rawLink);
+      if ((u.protocol === 'https:' || u.protocol === 'http:') && !/\s/.test(rawLink)) link = u.toString();
+    } catch {}
+    if (!link) {
+      return interactionResponse({
+        content: '❌ Please paste a single song link starting with `https://`.',
+        flags: EPHEMERAL_FLAG
+      });
+    }
 
     ctx.waitUntil((async () => {
       try {
         const resp = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
           method: 'POST',
           headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ content: `GREET_BOT_COMMAND: PLAY_SONG ${link} ${invokerId}` })
+          body: JSON.stringify({
+            content: `GREET_BOT_COMMAND: PLAY_SONG ${link} ${invokerId}`,
+            allowed_mentions: { parse: [] }
+          })
         });
         const msg = await resp.json();
         if (msg.id) {
@@ -461,7 +484,8 @@ export async function handleModalSubmit(body, env, ctx, guildId) {
     })());
 
     return interactionResponse({
-      content: `🎶 Added **${link}** to queue! Our bot will play it shortly.`,
+      content: `🎶 Added <${link}> to the queue! Our bot will play it shortly.`,
+      allowed_mentions: { parse: [] },
       flags: EPHEMERAL_FLAG
     });
   }

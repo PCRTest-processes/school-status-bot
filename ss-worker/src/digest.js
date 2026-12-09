@@ -6,7 +6,7 @@
 
 import { getEasternTimeStr, matchesScheduleTime, formatYmdNY, formatStatusDate } from './timeutil.js';
 import { SCHOOL_CALENDAR_EVENTS, getDefaultStatusColor } from './constants.js';
-import { HCPSS_URL, getStatusCards, determineStatusKey } from './scraper.js';
+import { HCPSS_URL, getStatusCards, determineStatusKey, alertCardOf } from './scraper.js';
 import { getActiveWeatherAlerts, formatWeatherAlertLines } from './weather.js';
 import {
   getDistrictStatuses,
@@ -27,12 +27,18 @@ async function buildDigestContext(env, districtId) {
   if (districtId === 'hcpss') {
     const fetched = await getStatusCards(env);
     const cards = fetched.cards;
+    // The headline must come from the card the status was classified from:
+    // with a Normal Operations card first and a closure second, the digest
+    // said "Normal Operations" under a closure-red embed.
+    const card = cards ? alertCardOf(cards) : null;
     return {
       name: 'HCPSS',
       county: 'Howard County',
       url: HCPSS_URL,
       statusKey: cards ? determineStatusKey(cards) : 'unknown_alert',
-      statusTitle: cards && cards[0] && cards[0].title ? cards[0].title : 'Status unavailable — check the HCPSS website',
+      statusTitle: card && card.title
+        ? card.title
+        : (cards ? 'Normal Operations' : 'Status unavailable — check the HCPSS website'),
       stale: !!fetched.stale,
       alertLines: formatWeatherAlertLines(await getActiveWeatherAlerts(env)),
       builtinCalendar: true

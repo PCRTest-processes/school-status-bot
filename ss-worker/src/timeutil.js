@@ -29,6 +29,21 @@ export function matchesScheduleTime(currentEtStr, scheduledTimeStr) {
   return diff >= 0 && diff <= 5;
 }
 
+// The calendar day a matched schedule slot belongs to. A 23:58 slot matched
+// at 0:02 is *yesterday's* 23:58 — keying the dedupe on today's date made it
+// look new, so every slot from 23:55 to 23:59 posted a second time just after
+// midnight.
+export function scheduleSlotYmd(todayYmd, currentEtStr, scheduledTimeStr) {
+  const [currH, currM] = String(currentEtStr).split(':').map(Number);
+  const [schedH, schedM] = String(scheduledTimeStr).split(':').map(Number);
+  if ([currH, currM, schedH, schedM].some(n => Number.isNaN(n))) return todayYmd;
+  if (schedH * 60 + schedM <= currH * 60 + currM) return todayYmd;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(todayYmd || ''));
+  if (!m) return todayYmd;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) - 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
 export function clockEmojiForTime(timeStr) {
   const [h] = String(timeStr).split(':').map(Number);
   const h12 = ((isNaN(h) ? 12 : h) % 12) || 12;

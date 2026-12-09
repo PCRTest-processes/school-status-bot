@@ -15,6 +15,9 @@ breaks without it, and how to rotate it.
 | `MANUAL_TRIGGER_TOKEN` | Bearer token for the manual POST trigger | Manual trigger endpoint disabled (fine) |
 | `OWNER_ID` | Your Discord user id | Worker Updates panel page locked for everyone |
 | `KV_BACKUP_PASSPHRASE` | Encrypts weekly KV backups | Backup workflow refuses to run; **losing it makes old backups unreadable** |
+| `GREETER_API_SECRET` | *(optional, Worker secret + ss-greeter env)* token the greeter sends to `/api/config`, `/api/temp_dj` and `/api/log` | The greeter sends its bot token instead, which works while both halves run as the same bot. Set it in **both** places if they ever use different bot accounts, or the greeter gets 403s |
+| `EMAIL_ALLOWED_SENDERS` | *(optional Worker var)* comma list of extra addresses or `@domains` allowed to post through Cloudflare Email Routing | Only `@hcpss.org` and `@schoolmessenger.com` senders are posted; mail forwarded from any other address is ignored |
+| `WORKER_BOT_ID` | *(optional, ss-greeter env)* the Worker's bot user id, if it isn't the greeter's own account | The greeter only obeys `GREET_BOT_COMMAND` messages posted by itself (or another bot) |
 
 ## Rotating a secret
 

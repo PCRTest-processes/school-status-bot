@@ -2627,7 +2627,11 @@ export async function postLog(env, logChannelId, message, stats = {}, guildId = 
   const payload = await buildControlPanelPayload(env, guildId);
 
   const panelMsgId = await env.STATUS_KV.get(panelMsgIdKey);
-  let success = false;
+  // Post a new panel only when there is none, or Discord says the old one is
+  // gone (404). Any other failure — a rate limit, a 5xx, a timeout — used to
+  // post a second panel too, leaving duplicates in the log channel; the next
+  // render simply edits the existing one again.
+  let needsNewPanel = !panelMsgId;
 
   if (panelMsgId) {
     try {
@@ -2639,15 +2643,13 @@ export async function postLog(env, logChannelId, message, stats = {}, guildId = 
         },
         body: JSON.stringify(payload)
       });
-      if (resp.ok) {
-        success = true;
-      }
+      if (resp.status === 404) needsNewPanel = true;
     } catch {
-      // If update fails, we'll post a new one below
+      // Transient: leave the existing panel for the next render to edit.
     }
   }
 
-  if (!success) {
+  if (needsNewPanel) {
     try {
       const resp = await fetch(`https://discord.com/api/v10/channels/${logChannelId}/messages`, {
         method: 'POST',

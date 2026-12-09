@@ -377,6 +377,46 @@ function pingRolesForAlerts(cfg, alerts) {
   return [...roles];
 }
 
+// Undoes mark-before-post for alerts whose post failed, so the next scan
+// announces them again. An entry that already has messages (a quiet notice
+// being upgraded to the emergency tier) keeps them and drops back to the
+// routine tier, so the upgrade is retried without losing the id of the
+// notice already in the channel. Exported for tests.
+export function unmarkForRetry(updatedSeen, alerts) {
+  for (const a of Array.isArray(alerts) ? alerts : []) {
+    const entry = a && a.event ? updatedSeen[a.event] : null;
+    if (!entry) continue;
+    if (entry.msgs && entry.msgs.length) {
+      updatedSeen[a.event] = { ...entry, tier: 'r' };
+    } else {
+      delete updatedSeen[a.event];
+    }
+  }
+}
+
+// The D1 row for one summarized alert. The summaries carry event, severity,
+// headline, onsetMs and endsMs — not the raw NWS id/effective/expires/
+// description the old code read, so every row got a fresh id (no dedupe across
+// scans or servers), an end time of 0 and an empty description. The id is now
+// stable per zone + event + onset, so the same alert seen by several servers
+// or scans is one row. Pure; exported for tests.
+export function weatherEventRecord(a, { zone, county, nowMs }) {
+  const onset = Number(a && a.onsetMs) || 0;
+  const ends = Number(a && a.endsMs) || 0;
+  return {
+    id: `${zone}:${(a && a.event) || 'Weather Alert'}:${onset || ends || nowMs}`,
+    event: (a && a.event) || 'Weather Alert',
+    severity: (a && a.severity) || '',
+    headline: (a && a.headline) || '',
+    description: (a && a.instruction) || (a && a.headline) || '',
+    zone,
+    county,
+    effective: onset || nowMs,
+    expires: ends,
+    timestamp: nowMs
+  };
+}
+
 // Runs from the per-minute cron, or with { force: true } from the /push-data
 // and /nws-hook push endpoints (skips the minute gate; quiet hours and the
 // per-guild seen map still apply, so a repeated ping can't double-post).
@@ -459,18 +499,7 @@ export async function maybeSendWeatherAlertNotices(env, now = new Date(), opts =
         try {
           const { recordWeatherEventToD1 } = await import('./db.js');
           for (const a of newAlerts) {
-            await recordWeatherEventToD1(env.DB, {
-              id: a.id || `${a.event}-${a.effective || nowMs}`,
-              event: a.event || 'Weather Alert',
-              severity: a.severity || '',
-              headline: a.headline || '',
-              description: a.description || '',
-              zone,
-              county,
-              effective: a.effective ? new Date(a.effective).getTime() : nowMs,
-              expires: a.expires ? new Date(a.expires).getTime() : 0,
-              timestamp: nowMs
-            });
+            await recordWeatherEventToD1(env.DB, weatherEventRecord(a, { zone, county, nowMs }));
           }
         } catch (err) {
           console.error('Failed to record weather alert to D1:', err);
@@ -496,7 +525,7 @@ export async function maybeSendWeatherAlertNotices(env, now = new Date(), opts =
           // right — but here it would trade a duplicate tornado warning for a
           // missing one on a single transient 500 (discordFetch has already
           // retried by this point). A duplicate is the better failure.
-          for (const a of emergency) delete updatedSeen[a.event];
+          unmarkForRetry(updatedSeen, emergency);
           seenDirty = true;
           // The one posting failure worth surfacing beyond the console — still
           // through the free logger, not a panel write, per the KV budget.
@@ -509,7 +538,7 @@ export async function maybeSendWeatherAlertNotices(env, now = new Date(), opts =
           // kind of wrong, and the alert history lives in the logs regardless.
           if (recordNotice(updatedSeen, emergency, posted, cfg.alert_channel_id)) seenDirty = true;
           logAction(`🚨 EMERGENCY alert (${events}) posted to <#${cfg.alert_channel_id}>${cfg.toggle_emergency_ping !== false ? ' with @everyone' : ''}.`, { guildId: gid });
-          await dispatchVoiceAnnouncement(env, gid, `HCPSS Emergency Weather Alert (${events})`);
+          await dispatchVoiceAnnouncement(env, gid, `${county} County Emergency Weather Alert (${events})`);
         }
       }
 
@@ -522,7 +551,9 @@ export async function maybeSendWeatherAlertNotices(env, now = new Date(), opts =
         // people who signed up for it. Roles are chosen per alert category
         // (winter / heat / default); `toggle_nws_alerts` gates whether the
         // notice posts at all; the roles themselves come from the panel.
-        const pingRoleIds = pingRolesForAlerts(cfg, routine);
+        // The server-wide "Pings" switch turns role pings off everywhere —
+        // status posts and the heads-up honored it, these notices didn't.
+        const pingRoleIds = cfg.toggle_pings !== false ? pingRolesForAlerts(cfg, routine) : [];
         const content = pingRoleIds.length ? pingRoleIds.map(id => `<@&${id}>`).join(' ') : '';
 
         const routineEmbed = {
@@ -545,7 +576,12 @@ export async function maybeSendWeatherAlertNotices(env, now = new Date(), opts =
           allowed_mentions: { parse: [], roles: pingRoleIds }
         });
         if (posted === null) {
-          console.error(`NWS issuance post failed for guild ${gid}`);
+          // Retry next scan, like the emergency tier. These were marked seen
+          // before posting, so one transient Discord error silently dropped a
+          // Winter Storm Warning notice for the rest of the alert's life.
+          unmarkForRetry(updatedSeen, routine);
+          seenDirty = true;
+          console.error(`NWS issuance post failed for guild ${gid} — retrying next scan`);
         } else {
           sent++;
           // Remember where the notice landed so maybeCleanupExpiredAlertNotices
@@ -555,7 +591,7 @@ export async function maybeSendWeatherAlertNotices(env, now = new Date(), opts =
           if (recordNotice(updatedSeen, routine, posted, cfg.alert_channel_id)) seenDirty = true;
           const routineEvents = routine.map(a => a.event).join(', ');
           logAction(`⚠️ NWS issuance notice (${routineEvents}) posted to <#${cfg.alert_channel_id}>.`, { guildId: gid });
-          await dispatchVoiceAnnouncement(env, gid, `HCPSS Weather Alert (${routineEvents})`);
+          await dispatchVoiceAnnouncement(env, gid, `${county} County Weather Alert (${routineEvents})`);
         }
       }
 

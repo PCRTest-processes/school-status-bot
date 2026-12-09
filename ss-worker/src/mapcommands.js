@@ -6,25 +6,61 @@ import { graph } from './graphData.js';
 import { findPath } from './pathfinding.js';
 import UPNG from 'upng-js';
 
+// A member's class schedule is personal data, so it is stored per server
+// (`class_schedule:<guild>:<user>`, purged with the server's data and listed
+// in /mydata) and expires after a school year. The old `schedule:<user>` key
+// was global, never expired, and nothing could find it to delete it; it is
+// moved to the new key (and removed) the first time it is read.
+export const CLASS_SCHEDULE_TTL_SECONDS = 365 * 24 * 60 * 60;
+
+export function classScheduleKey(guildId, userId) {
+  return `class_schedule:${guildId || 'dm'}:${userId}`;
+}
+
+async function readSchedule(env, guildId, userId) {
+  const key = classScheduleKey(guildId, userId);
+  const current = await env.STATUS_KV.get(key);
+  if (current) return current;
+  const legacyKey = `schedule:${userId}`;
+  const legacy = await env.STATUS_KV.get(legacyKey);
+  if (legacy) {
+    await env.STATUS_KV.put(key, legacy, { expirationTtl: CLASS_SCHEDULE_TTL_SECONDS });
+    await env.STATUS_KV.delete(legacyKey).catch(() => {});
+  }
+  return legacy;
+}
+
+// "P1" / "p 1" → "P-1": the map names portables "P-#", and the old note told
+// members to re-run setup by hand instead of the bot just reading it right.
+export function normalizeRoom(room) {
+  if (room === null || room === undefined) return room;
+  const s = String(room).trim();
+  const m = /^p\s*-?\s*(\d+)$/i.exec(s);
+  return m ? `P-${m[1]}` : s;
+}
+
 export async function handleSetupClasses(body, env) {
   const userId = getInvokerId(body);
+  const guildId = body.guild_id || '';
   const options = body.data?.options || [];
-  const p1 = getCommandOption(options, 'p1');
-  const p2 = getCommandOption(options, 'p2');
-  const p3 = getCommandOption(options, 'p3');
-  const p4a = getCommandOption(options, 'p4a');
-  const p4b = getCommandOption(options, 'p4b');
-  const p5 = getCommandOption(options, 'p5');
-  const p6 = getCommandOption(options, 'p6');
+  const opt = name => normalizeRoom(getCommandOption(options, name));
+  const p1 = opt('p1');
+  const p2 = opt('p2');
+  const p3 = opt('p3');
+  const p4a = opt('p4a');
+  const p4b = opt('p4b');
+  const p5 = opt('p5');
+  const p6 = opt('p6');
   const lunch_a = getCommandOption(options, 'lunch_a');
   const lunch_b = getCommandOption(options, 'lunch_b');
 
   const schedule = { p1, p2, p3, p4a, p4b, p5, p6, lunch_a, lunch_b };
-  
-  await env.STATUS_KV.put(`schedule:${userId}`, JSON.stringify(schedule));
+
+  await env.STATUS_KV.put(classScheduleKey(guildId, userId), JSON.stringify(schedule), { expirationTtl: CLASS_SCHEDULE_TTL_SECONDS });
+  await env.STATUS_KV.delete(`schedule:${userId}`).catch(() => {});
 
   return interactionResponse({
-    content: `✅ Your schedule has been saved! You can now use \`/mapmyclass [day]\` to see your route.\n\n⚠️ **Note:** If any of your classes are in portables, please ensure they are formatted as \`P-#\` (e.g., \`P-1\`, \`P-6\`) instead of \`P1\`. If they aren't, run the setup command again to fix them!`,
+    content: `✅ Your schedule has been saved for this server! You can now use \`/mapmyclass [day]\` to see your route.\n\nPortable rooms can be typed as \`P1\` or \`P-1\`. Your schedule is kept for one school year and is deleted if the server removes the bot or runs \`/mydata delete\`.`,
     flags: EPHEMERAL_FLAG
   });
 }
@@ -60,12 +96,19 @@ function drawLine(png, x0, y0, x1, y1) {
   }
 }
 
-export async function handleMapMyClass(body, env) {
+// The map's cafeteria is "903 Cafeteria"; looking for a room named exactly
+// "903" or "Cafeteria" never matched, so lunch was never on the route.
+export function cafeteriaRoomName(roomMapping) {
+  const keys = Object.keys(roomMapping || {});
+  return keys.find(k => /cafeteria/i.test(k)) || keys.find(k => /^903\b/.test(k)) || null;
+}
+
+export async function handleMapMyClass(body, env, ctx = null) {
   const userId = getInvokerId(body);
   const options = body.data?.options || [];
   const day = getCommandOption(options, 'day');
 
-  const scheduleRaw = await env.STATUS_KV.get(`schedule:${userId}`);
+  const scheduleRaw = await readSchedule(env, body.guild_id || '', userId);
   if (!scheduleRaw) {
     return interactionResponse({
       content: `❌ I don't have your schedule yet. Please run \`/setupclasses\` first!`,
@@ -92,10 +135,10 @@ export async function handleMapMyClass(body, env) {
       const pts = [];
       for (let r of sequence) {
         if (!r) continue;
+        r = normalizeRoom(r);
         if (r.toLowerCase().includes('lunch')) {
-          // Use cafeteria coordinates
-          if (graph.roomMapping['903']) pts.push('903');
-          else if (graph.roomMapping['Cafeteria']) pts.push('Cafeteria');
+          const cafeteria = cafeteriaRoomName(graph.roomMapping);
+          if (cafeteria) pts.push(cafeteria);
           continue;
         }
         const rmMatch = r.replace(/[^0-9A-Za-z-]/g, '').toUpperCase();
@@ -193,8 +236,8 @@ export async function handleMapMyClass(body, env) {
     }
   })();
 
-  if (env && env.ctx && typeof env.ctx.waitUntil === 'function') {
-    env.ctx.waitUntil(generateRoute);
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(generateRoute);
   }
 
   return deferredInteractionResponse();

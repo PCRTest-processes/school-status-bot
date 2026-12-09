@@ -71,29 +71,27 @@ test('Autocomplete: districtchannel returns neighboring districts', async () => 
   assert.ok(data.data.choices.some(c => c.value === 'bcps'));
 });
 
-test('Autocomplete: events returns filtered custom calendar events', async () => {
+test('Autocomplete: /events remove suggests this server\'s stored event dates', async () => {
   const body = {
     type: 4,
     guild_id: 'g1',
     data: {
       name: 'events',
-      options: [{ name: 'title', value: 'exam', focused: true }]
+      options: [{ type: 1, name: 'remove', options: [{ name: 'date', value: 'exam', focused: true }] }]
     }
   };
 
+  // Events are stored as calendar_event:<guild>:<date> keys (another guild's
+  // event must not show up).
+  const store = new Map([
+    ['calendar_event:g1:2026-12-18', 'Final Exams'],
+    ['calendar_event:g1:2026-12-23', 'Winter Break'],
+    ['calendar_event:g2:2026-12-19', 'Other server exam']
+  ]);
   const env = {
     STATUS_KV: {
-      get: async (k) => {
-        if (k === 'config:g1') {
-          return JSON.stringify({
-            calendar_events: [
-              { title: 'Final Exams', date: '2026-12-18' },
-              { title: 'Winter Break', date: '2026-12-23' }
-            ]
-          });
-        }
-        return null;
-      }
+      get: async (k) => (store.has(k) ? store.get(k) : null),
+      list: async ({ prefix }) => ({ keys: [...store.keys()].filter(k => k.startsWith(prefix)).map(name => ({ name })), list_complete: true })
     }
   };
 
@@ -102,5 +100,6 @@ test('Autocomplete: events returns filtered custom calendar events', async () =>
   assert.equal(data.type, 8);
   assert.ok(Array.isArray(data.data.choices));
   assert.equal(data.data.choices.length, 1);
-  assert.equal(data.data.choices[0].value, 'Final Exams');
+  assert.equal(data.data.choices[0].value, '2026-12-18');
+  assert.match(data.data.choices[0].name, /Final Exams/);
 });

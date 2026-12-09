@@ -23,7 +23,7 @@ import { computeClosureOutlook, formatOutlookLines, OUTLOOK_LEVELS } from './out
 import { getSnowfallForecast, formatSnowfallLines } from './snowfall.js';
 import { getCountyOutagePicture } from './outages.js';
 import { getChartIncidents, formatRoadLines } from './roads.js';
-import { getStatusCards, determineStatusKey, HCPSS_URL } from './scraper.js';
+import { getStatusCards, determineStatusKey, alertCardOf, statusDateInfo, HCPSS_URL } from './scraper.js';
 import { getConfig, getEffectiveConfig } from './config.js';
 import { discordFetch } from './discord.js';
 import { logAction } from './actionlog.js';
@@ -57,7 +57,20 @@ export function shouldEscalate(state, todayYmd, newLevel) {
 // Builds everything one district's heads-up needs (outlook, embed fields,
 // link), or null when that district's evening doesn't warrant one. The data
 // getters are all KV-cached, so sharing across districts is free.
-async function buildHeadsUpContext(env, districtId) {
+// Status that matters for *tomorrow*. At 7 PM the HCPSS page often still
+// shows this morning's delay or early dismissal; that said nothing about
+// tomorrow but suppressed the heads-up. A card dated before tomorrow counts as
+// "nothing announced for tomorrow yet". Pure; exported for tests.
+export function statusKeyForTomorrow(cards, tomorrowYmd, now = new Date()) {
+  if (!cards) return 'normal_operations';
+  const key = determineStatusKey(cards);
+  if (key === 'normal_operations' || !tomorrowYmd) return key;
+  const card = alertCardOf(cards);
+  const ymd = card && card.date ? statusDateInfo(card.date, now).ymd : '';
+  return ymd && ymd < tomorrowYmd ? 'normal_operations' : key;
+}
+
+async function buildHeadsUpContext(env, districtId, tomorrowYmd = '') {
   const isHcpss = districtId === 'hcpss';
   const meta = isHcpss ? null : getDistrictMeta(districtId);
   if (!isHcpss && !meta) return null;
@@ -78,7 +91,7 @@ async function buildHeadsUpContext(env, districtId) {
   if (isHcpss) {
     neighbors = districtStatuses;
     const fetched = await getStatusCards(env);
-    statusKey = fetched.cards ? determineStatusKey(fetched.cards) : 'normal_operations';
+    statusKey = statusKeyForTomorrow(fetched.cards, tomorrowYmd);
   } else {
     const mine = districtStatuses.find(d => d.id === districtId);
     if (!mine || mine.status === 'unavailable') return null;
@@ -88,7 +101,7 @@ async function buildHeadsUpContext(env, districtId) {
       const fetched = await getStatusCards(env);
       if (fetched.cards) {
         neighbors = [
-          { id: 'hcpss', name: 'Howard Co.', status: statusKeyToDistrictStatus(determineStatusKey(fetched.cards)), detail: '' },
+          { id: 'hcpss', name: 'Howard Co.', status: statusKeyToDistrictStatus(statusKeyForTomorrow(fetched.cards, tomorrowYmd)), detail: '' },
           ...neighbors
         ];
       }
@@ -169,7 +182,7 @@ export async function maybeSendHeadsUp(env) {
     const primary = cfg.primary_district && cfg.primary_district !== 'hcpss' ? cfg.primary_district : 'hcpss';
     if (!contexts.has(primary)) {
       try {
-        contexts.set(primary, await buildHeadsUpContext(env, primary));
+        contexts.set(primary, await buildHeadsUpContext(env, primary, tomorrowYmd));
       } catch (e) {
         console.error(`Heads-up context failed for district ${primary}:`, e);
         contexts.set(primary, null);

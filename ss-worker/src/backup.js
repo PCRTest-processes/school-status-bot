@@ -11,6 +11,9 @@ import { logAction } from './actionlog.js';
 import { postMessageToChannel } from './discord.js';
 
 export const BACKUP_DATE_KEY = 'last_kv_backup_date';
+export const BACKUP_ATTEMPT_KEY = 'last_kv_backup_attempt';
+const BACKUP_FAIL_NOTICE_KEY = 'last_kv_backup_fail_notice';
+const BACKUP_RETRY_MS = 60 * 60 * 1000;
 
 /**
  * Runs a full KV export and writes the snapshot to the Cloudflare R2 bucket.
@@ -197,6 +200,14 @@ export async function maybeRunKvBackup(env) {
   const lastRun = await env.STATUS_KV.get(BACKUP_DATE_KEY);
   if (lastRun === todayStr) return null;
 
+  // A failed backup used to be retried on every cron tick for the rest of the
+  // Monday — re-reading every stored key and posting a failure message to
+  // Discord each minute. Now: at most one attempt an hour, and one failure
+  // message a day.
+  const lastAttempt = Number(await env.STATUS_KV.get(BACKUP_ATTEMPT_KEY) || 0);
+  if (Date.now() - lastAttempt < BACKUP_RETRY_MS) return null;
+  await env.STATUS_KV.put(BACKUP_ATTEMPT_KEY, String(Date.now()), { expirationTtl: 2 * 24 * 3600 });
+
   try {
     const kvResult = await runKvBackup(env);
     if (env.DB) {
@@ -207,6 +218,8 @@ export async function maybeRunKvBackup(env) {
     console.error('Scheduled KV backup to R2 failed:', err);
     logAction(`Scheduled KV backup to R2 failed: ${err && err.message ? err.message : err}`, { level: 'error' });
     try {
+      if (await env.STATUS_KV.get(BACKUP_FAIL_NOTICE_KEY) === todayStr) return null;
+      await env.STATUS_KV.put(BACKUP_FAIL_NOTICE_KEY, todayStr, { expirationTtl: 2 * 24 * 3600 });
       const channelId = env.DISCORD_LOG_CHANNEL_ID || '1524911607942221965';
       await postMessageToChannel(env, {
         __channelId: channelId,

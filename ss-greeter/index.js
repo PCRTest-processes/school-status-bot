@@ -963,9 +963,28 @@ musicPlayer.on(AudioPlayerStatus.Buffering, () => {
   console.log('⏳ AudioPlayer buffering...');
 });
 
-const WORKER_URL = 'https://ss-worker.kodymcmonagle808.workers.dev';
+const WORKER_URL = process.env.WORKER_URL || 'https://ss-worker.kodymcmonagle808.workers.dev';
 const configCache = new Map();
 const configCacheTime = new Map();
+
+// The Worker's /api/config, /api/temp_dj and /api/log now require a token
+// (they used to be open to anyone). GREETER_API_SECRET if both sides set one,
+// otherwise the bot token, which the Worker already holds for the same bot.
+const WORKER_TOKEN = process.env.GREETER_API_SECRET || process.env.DISCORD_BOT_TOKEN || '';
+function workerAuthHeaders() {
+  return WORKER_TOKEN ? { Authorization: `Bearer ${WORKER_TOKEN}` } : {};
+}
+
+// GREET_BOT_COMMAND messages are how the Worker drives this bot, so only the
+// bot itself may send them — any member could type one before. If the Worker
+// ever posts as a different bot account, set WORKER_BOT_ID to its user ID.
+function isTrustedBridgeMessage(message) {
+  const author = message && message.author;
+  if (!author) return false;
+  if (client.user && author.id === client.user.id) return true;
+  if (process.env.WORKER_BOT_ID) return author.id === process.env.WORKER_BOT_ID;
+  return !!author.bot && !message.webhookId;
+}
 
 async function getGuildConfig(guildId) {
   const now = Date.now();
@@ -973,7 +992,7 @@ async function getGuildConfig(guildId) {
     return configCache.get(guildId);
   }
   try {
-    const res = await fetch(`${WORKER_URL}/api/config?guild_id=${guildId}`);
+    const res = await fetch(`${WORKER_URL}/api/config?guild_id=${guildId}`, { headers: workerAuthHeaders() });
     if (res.ok) {
       const config = await res.json();
       configCache.set(guildId, config);
@@ -1210,7 +1229,7 @@ async function logToPanel(guildId, message) {
   try {
     await fetch(`${WORKER_URL}/api/log`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...workerAuthHeaders() },
       body: JSON.stringify({ guild_id: guildId, message })
     });
   } catch (err) {
@@ -1305,7 +1324,7 @@ client.on('messageCreate', async (message) => {
         if (!isExpected) {
           try {
             // Check if they are a temporary DJ
-            const tempRes = await fetch(`${WORKER_URL}/api/temp_dj?guild_id=${message.guild.id}&user_id=${message.author.id}`);
+            const tempRes = await fetch(`${WORKER_URL}/api/temp_dj?guild_id=${message.guild.id}&user_id=${message.author.id}`, { headers: workerAuthHeaders() });
             if (tempRes.ok) {
               const data = await tempRes.json();
               if (data.is_temp_dj) {
@@ -1325,6 +1344,12 @@ client.on('messageCreate', async (message) => {
         }
       }
     }
+  }
+
+  // A member typing a bridge command (or a song "link" smuggling one in) must
+  // never drive the bot: only the bot's own posts count.
+  if (message.content.startsWith('GREET_BOT_COMMAND:') && !isTrustedBridgeMessage(message)) {
+    return;
   }
 
   // Voice announcement commands are always processed, independent of the music player

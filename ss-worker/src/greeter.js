@@ -55,6 +55,36 @@ async function saveGreetedUserIds(env, guildId, userIds) {
   await env.STATUS_KV.put(greetedKey(guildId), JSON.stringify([...userIds]));
 }
 
+const MEMBER_PAGE_SIZE = 1000;
+const MAX_MEMBER_PAGES = 10;
+
+// Every member, following Discord's `after` cursor. Returns null when the
+// first page can't be read (no GUILD_MEMBERS intent, missing access).
+export async function fetchAllMembers(token, guildId) {
+  const all = [];
+  let after = '0';
+  for (let page = 0; page < MAX_MEMBER_PAGES; page++) {
+    const resp = await fetch(`https://discord.com/api/v10/guilds/${guildId}/members?limit=${MEMBER_PAGE_SIZE}&after=${after}`, {
+      headers: { Authorization: `Bot ${token}` }
+    });
+    if (!resp.ok) {
+      if (page === 0) {
+        console.error(`Greeter: Failed to fetch members for guild ${guildId} (status ${resp.status}). Ensure the GUILD_MEMBERS intent is enabled.`);
+        return null;
+      }
+      break;
+    }
+    const batch = await resp.json();
+    if (!Array.isArray(batch)) return page === 0 ? null : all;
+    all.push(...batch);
+    if (batch.length < MEMBER_PAGE_SIZE) break;
+    const last = batch[batch.length - 1];
+    if (!last || !last.user || !last.user.id) break;
+    after = last.user.id;
+  }
+  return all;
+}
+
 /**
  * Checks for members in all configured guilds who don't have status roles and haven't been greeted.
  */
@@ -107,19 +137,13 @@ export async function checkNewMembersAndDM(env) {
       const guild = await guildResp.json();
       const guildName = guild.name;
 
-      // 3. Fetch guild members (up to 1000)
+      // 3. Fetch guild members, every page. Discord returns at most 1,000 per
+      // call (ordered by user ID); reading one page meant members past the
+      // first 1,000 were never welcomed. Capped so a huge server can't eat the
+      // run's request budget — the rest are picked up on the next run.
       // Note: Requires GUILD_MEMBERS privileged intent enabled in Discord Developer Portal!
-      const membersResp = await fetch(`https://discord.com/api/v10/guilds/${guildId}/members?limit=1000`, {
-        headers: { Authorization: `Bot ${token}` }
-      });
-      if (!membersResp.ok) {
-        console.error(`Greeter: Failed to fetch members for guild ${guildId} (status ${membersResp.status}). Ensure the GUILD_MEMBERS intent is enabled.`);
-        continue;
-      }
-      const members = await membersResp.json();
-      if (!Array.isArray(members)) {
-        continue;
-      }
+      const members = await fetchAllMembers(token, guildId);
+      if (!members) continue;
 
       // 4. Get all previously greeted users to avoid individual KV gets
       const greetedUserIds = await getGreetedUserIds(env, guildId);

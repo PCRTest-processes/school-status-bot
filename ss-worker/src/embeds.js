@@ -30,7 +30,7 @@ import { getConfig, getEffectiveConfig, getActiveOverride } from './config.js';
 import { getCalendarEvent } from './calendar.js';
 import { getStatusHistory } from './history.js';
 import { computeSnowDayBudget, formatSnowDayBudgetLines } from './snowbudget.js';
-import { getABDay, formatABDayLine, closureDatesFromHistory } from './abday.js';
+import { getABDay, formatABDayLine, getClosureDates } from './abday.js';
 
 export function footerWithCheckedAt(label, checkedAt) {
   return `${label} - Last checked ${formatCheckedAt(checkedAt)}`;
@@ -184,6 +184,9 @@ const EMBED_TOTAL_LIMIT = 6000;
 function clampText(text, limit) {
   const s = String(text || '');
   if (s.length <= limit) return s;
+  // slice(0, limit - 1) with a limit of 0 would be slice(0, -1): nearly the
+  // whole string, i.e. no clamp at all.
+  if (limit <= 1) return limit === 1 ? '…' : '';
   // Prefer cutting at a line break so a truncated list loses whole lines.
   const cut = s.lastIndexOf('\n', limit - 2);
   return `${s.slice(0, cut > limit / 2 ? cut : limit - 1).trimEnd()}…`;
@@ -220,6 +223,37 @@ export function enforceEmbedBudget(embed) {
     embed.description = clampText(embed.description, Math.max(0, embed.description.length - overshoot - 1));
   }
   return embed;
+}
+
+// Discord's 6,000-character cap is per *message*, across every embed in it,
+// not per embed. A long announcement split into continuation embeds passed
+// the per-embed check and still got the whole status post rejected. Context
+// fields go first (least critical), then trailing continuation embeds (the
+// page link carries the rest), and only then is the text itself clamped.
+// Exported for tests.
+export function enforceMessageBudget(embeds) {
+  const list = (Array.isArray(embeds) ? embeds : []).filter(Boolean).map(enforceEmbedBudget);
+  const total = () => list.reduce((sum, e) => sum + embedTotalSize(e), 0);
+  const first = list[0];
+  while (total() > EMBED_TOTAL_LIMIT && first && Array.isArray(first.fields) && first.fields.length) {
+    first.fields.pop();
+  }
+  let dropped = false;
+  while (total() > EMBED_TOTAL_LIMIT && list.length > 1) {
+    list.pop();
+    dropped = true;
+  }
+  const last = list[list.length - 1];
+  if (dropped && last) {
+    const note = '\n\n*…continued on the official status page.*';
+    const room = EMBED_TOTAL_LIMIT - (total() - (last.description || '').length) - note.length;
+    last.description = `${clampText(last.description || '', Math.max(0, room))}${note}`;
+  }
+  if (total() > EMBED_TOTAL_LIMIT && last && last.description) {
+    const overshoot = total() - EMBED_TOTAL_LIMIT;
+    last.description = clampText(last.description, Math.max(0, last.description.length - overshoot - 1));
+  }
+  return list;
 }
 
 export async function buildStatusEmbeds(env, footer = 'School Status', cards = null, config = null, staleInfo = null, guildId = '', checkedAtOverride = null) {
@@ -267,8 +301,7 @@ export async function buildStatusEmbeds(env, footer = 'School Status', cards = n
   let closureDates = new Set();
   if (abDayEnabled && env && env.STATUS_KV) {
     try {
-      const history = await getStatusHistory(env);
-      closureDates = closureDatesFromHistory(history);
+      closureDates = await getClosureDates(env);
     } catch {}
   }
 
@@ -424,7 +457,7 @@ export async function buildStatusEmbeds(env, footer = 'School Status', cards = n
     }
   }
 
-  return embeds.map(enforceEmbedBudget);
+  return enforceMessageBudget(embeds);
 }
 
 export function buildStatusErrorEmbeds(error, footer = 'School Status', config = null) {
@@ -584,7 +617,7 @@ export async function buildDistrictStatusEmbeds(env, config, guildId = '', hcpss
     }
   }
 
-  return { embeds: embeds.map(enforceEmbedBudget), statusKey };
+  return { embeds: enforceMessageBudget(embeds), statusKey };
 }
 
 export function buildOverrideEmbeds(override, footer = 'School Status', config = null, checkedAtOverride = null) {
@@ -605,7 +638,7 @@ export function buildOverrideEmbeds(override, footer = 'School Status', config =
   const body = details ? `## **${statusLabel}**\n\n${details}` : `## **${statusLabel}**`;
   const thumbnailUrl = getStatusThumbnail(statusKey);
 
-  return splitEmbeds(title, body, HCPSS_URL, color, customFooter, checkedAt, thumbnailUrl).slice(0, MAX_EMBEDS);
+  return enforceMessageBudget(splitEmbeds(title, body, HCPSS_URL, color, customFooter, checkedAt, thumbnailUrl).slice(0, MAX_EMBEDS));
 }
 
 export async function buildStatusPayload(env, { includeComponents = false, footer = 'School Status', guildId = '', cards = null, error = null, stale = false, staleAt = 0, checkedAt = null } = {}) {

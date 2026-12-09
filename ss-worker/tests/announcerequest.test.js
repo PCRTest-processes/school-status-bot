@@ -135,9 +135,16 @@ test('requestannouncement deny modal DMs user with reason', async (t) => {
         footer: { text: 'School Status · Announcement Request System' }
       }]
     },
-    member: { user: { id: 'staff-456' } }
+    member: { user: { id: 'staff-456' }, permissions: '8' }
   };
   const ctx = { waitUntil: async (fn) => await fn() };
+
+  // A member who isn't staff can't deny (or DM) on staff's behalf.
+  const outsider = { ...denyBody, member: { user: { id: 'rando' }, roles: [], permissions: '0' } };
+  const refused = await (await handleModalSubmit(outsider, env, ctx, 'g1')).json();
+  assert.match(refused.data.content, /Only staff/);
+  assert.equal(dmPosts.length, 0);
+
   const res = await handleModalSubmit(denyBody, env, ctx, 'g1');
   const data = await res.json();
   assert.match(data.data.content, /denied/);

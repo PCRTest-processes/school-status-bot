@@ -3,7 +3,7 @@
 import { EPHEMERAL_FLAG, ALL_STATUS_LABELS, STATUS_LABELS, SCHOOL_CALENDAR_EVENTS } from './constants.js';
 import { formatCheckedAt, formatStatusDate, formatYmdNY, getEasternTimeStr, isInStormWindow, nextScheduledTime, formatScheduleTimeLabel } from './timeutil.js';
 import { HCPSS_URL, getStatusCards, determineStatusKey } from './scraper.js';
-import { getStatusHistory, computeIncidentStats, getYearlyStats, schoolYearLabel, INCIDENT_KEYS } from './history.js';
+import { getStatusHistory, computeIncidentStats, getYearlyStats, schoolYearLabel, INCIDENT_KEYS, distinctIncidents } from './history.js';
 import { getDistrictStatuses, formatDistrictLines, getDistrictMeta, statusKeyToDistrictStatus, HCPSS_COUNTY, DISTRICTS } from './districts.js';
 import { buildDecisionWatchEntries, buildDecisionWatchDescription } from './decisionwatch.js';
 import { getCommandOption, getInvokerId, updateInteractionOriginal } from './discord.js';
@@ -362,6 +362,38 @@ export async function runMyDataViewCommand(env, guildId) {
 
   const pingRoleCount = Object.values(cfg.status_ping_roles || {}).filter(Boolean).length;
 
+  // Everything else stored per server, so this page matches what
+  // `/mydata delete` actually removes (it used to leave most of it out).
+  const countPrefix = async (prefix) => {
+    let n = 0;
+    let cursor;
+    try {
+      do {
+        const res = await env.STATUS_KV.list({ prefix, cursor });
+        n += (res.keys || []).length;
+        cursor = res.list_complete ? undefined : res.cursor;
+      } while (cursor);
+    } catch {}
+    return n;
+  };
+  let emailLogCount = 0;
+  try {
+    const raw = await env.STATUS_KV.get(`email_logs:${guildId}`);
+    const parsed = raw ? JSON.parse(raw) : [];
+    emailLogCount = Array.isArray(parsed) ? parsed.length : 0;
+  } catch {}
+  let archivedEmails = 0;
+  if (env.DB) {
+    try {
+      const row = await env.DB.prepare('SELECT count(*) AS cnt FROM emails WHERE guild_id = ?').bind(String(guildId)).first();
+      archivedEmails = Number(row && row.cnt) || 0;
+    } catch {}
+  }
+  const socialHooks = await countPrefix(`social_hook:${guildId}:`);
+  const classSchedules = await countPrefix(`class_schedule:${guildId}:`);
+  const applications = (await countPrefix(`dank_applied:${guildId}:`)) + (await countPrefix(`staffapp_applied:${guildId}:`));
+  const joinLogsSet = !!(await env.STATUS_KV.get(`joinlogs_config:${guildId}`));
+
   return {
     embeds: [{
       title: '🗄️ Data Stored for This Server',
@@ -378,9 +410,15 @@ export async function runMyDataViewCommand(env, guildId) {
         `• **School subscriptions**: ${schoolSubCount} user(s) registered a school via \`/myschool\`\n` +
         `• **Welcomed members**: ${greetedCount} user ID(s) (so nobody is greeted twice)\n` +
         `• **Custom calendar events**: ${calendarCount}\n` +
+        `• **Class schedules**: ${classSchedules} member(s) saved room numbers via \`/setupclasses\`\n` +
+        `• **Application records**: ${applications} user ID(s) that applied (so nobody applies twice)\n` +
+        `• **Join-log settings**: ${joinLogsSet ? 'configured (channel and role IDs)' : 'not set'}\n` +
+        `• **Social webhook links**: ${socialHooks}\n` +
+        `• **School email notices**: ${emailLogCount} recent post(s) listed, ${archivedEmails} email(s) archived for search (subject, text and AI summary)\n` +
         `• **Panel log lines**: ${logCount} (the control panel's Recent Logs list)\n` +
         `• **Bookkeeping**: last posted message/channel IDs, last check timestamps\n\n` +
-        'No message content, names, or other personal information is stored.\n' +
+        'Members are stored only as Discord user IDs, except for the class schedules above. ' +
+        'Archived school emails keep their full text.\n' +
         'Use `/mydata delete` to erase all of it, or simply remove the bot — departed servers are purged automatically within a day.\n' +
         'Separately, the bot writes an operational log of its own actions (what it posted, which settings ' +
         'changed and by whom) to its hosting platform, readable on the panel\'s **System Logs** page. ' +
@@ -747,7 +785,7 @@ export async function runStatsCommand(env, guildId = '') {
   // guilds always count from their district's history.
   const countsDisplay = Object.entries(incidentLabels).map(([key, label]) => {
     const count = (joinedAt || districtId)
-      ? history.filter(h => h.status_key === key).length
+      ? distinctIncidents(history).filter(h => h.status_key === key).length
       : (stats[key] || 0);
     return `• **${label}**: ${count}`;
   }).join('\n');
@@ -1400,16 +1438,26 @@ export async function runSocialLinkCommand(body, env) {
     return { content: '❌ Please select a channel.', flags: 64 };
   }
 
-  // Generate a random token for this server's webhook
-  // For security and simplicity, we'll store it in KV under social_hook:<guild_id>
-  // Value will be the channel ID.
-  // The secret will be a hash of the guild ID + DISCORD_PUBLIC_KEY to avoid saving raw secrets if we don't want to.
-  // Actually, generating a random token and saving it in KV is best.
-  
+  // One live webhook per server, stored as social_hook:<guild>:<token> → the
+  // channel ID. Generating a new link revokes every earlier one: tokens used
+  // to accumulate forever, so a leaked link could never be shut off.
+  let revoked = 0;
+  try {
+    let cursor;
+    do {
+      const res = await env.STATUS_KV.list({ prefix: `social_hook:${guildId}:`, cursor });
+      for (const k of res.keys || []) {
+        await env.STATUS_KV.delete(k.name).catch(() => {});
+        revoked++;
+      }
+      cursor = res.list_complete ? undefined : res.cursor;
+    } while (cursor);
+  } catch {}
+
   const tokenBytes = new Uint8Array(16);
   crypto.getRandomValues(tokenBytes);
   const token = Array.from(tokenBytes).map(b => b.toString(16).padStart(2, '0')).join('');
-  
+
   await env.STATUS_KV.put(`social_hook:${guildId}:${token}`, channelId);
 
   // Use PUBLIC_BASE_URL if available, otherwise generic
@@ -1425,6 +1473,7 @@ You can use this URL to automatically forward Facebook, Instagram, or Twitter po
 ${webhookUrl}
 \`\`\`
 *(Keep this URL secret! Anyone with it can post to that channel as the bot.)*
+${revoked ? `\n🔒 ${revoked} older webhook link(s) for this server were revoked and no longer work. Running \`/social-link\` again always replaces the current link.\n` : '\nIf this link ever leaks, run `/social-link` again: the new link replaces it and the old one stops working.\n'}
 
 ### How to set it up (Make.com Example):
 1. Create a new Scenario in Make.com.

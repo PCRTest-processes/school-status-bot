@@ -1,6 +1,6 @@
 # Privacy Policy for School Status
 
-**Last Updated: July 29, 2026**
+**Last Updated: December 9, 2026**
 
 This Privacy Policy explains what information the "School Status" Discord bot ("the Bot," "we," "us," or "our") collects, how it is used, and your rights regarding that information.
 
@@ -19,11 +19,15 @@ School Status is designed to collect the **minimum data necessary** to function.
 
 **Opt-In Notification Data:**
 - If a user runs `/myschool`, the school name they typed is stored with their User ID and used solely to match publicly posted school-specific notices for DM alerts. It is removed with `/myschool clear`, when the server's data is deleted, or when the bot leaves the server.
+- If a user runs `/setupclasses`, the room numbers and lunch periods they enter are stored with their User ID for that server, used only to draw their `/mapmyclass` route. They expire after one year and are removed when the server's data is deleted or the bot leaves the server.
+
+**School Announcement Archive:**
+- Public HCPSS announcement emails that the Bot posts to a server are archived for that server (subject, text, and an AI summary) so they can be searched with `/searchemails`. The archive is deleted with the rest of the server's data.
 
 **We do NOT collect:**
 - Message content outside of direct command interactions
 - Private messages
-- Personal information such as names, email addresses, or school enrollment data
+- Personal information such as names or email addresses, or school enrollment data beyond the room numbers a user chooses to save with `/setupclasses`
 - Voice channel data or audio
 
 ## 2. How We Use Information

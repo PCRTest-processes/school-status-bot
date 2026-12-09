@@ -1,8 +1,9 @@
 // The core check-and-post loop plus scraper health tracking (consecutive
 // failure alerts and recovery notices).
 
-import { getEasternTimeStr, matchesScheduleTime, formatYmdNY, formatStatusDate, stormTickSlot, middayTickSlot, conversionTickSlot } from './timeutil.js';
-import { getStatusCards, validateScrape } from './scraper.js';
+import { getEasternTimeStr, matchesScheduleTime, scheduleSlotYmd, formatYmdNY, formatStatusDate, stormTickSlot, middayTickSlot, conversionTickSlot } from './timeutil.js';
+import { getStatusCards, validateScrape, alertCardOf, statusDateInfo } from './scraper.js';
+import { isClosureStatus, recordClosureDay } from './abday.js';
 import { getActiveWeatherAlerts, hasStormAlert } from './weather.js';
 import { getDistrictStatuses, getDistrictMeta, DISTRICT_STATUS_TO_KEY, DISTRICT_STATUS_LABELS } from './districts.js';
 import { trackStatusHistory, getStatusHistory } from './history.js';
@@ -191,17 +192,38 @@ async function handleFormatDrift(env, targetGuildIds, getCfg, reason) {
   }).catch(() => {});
 }
 
+// The scraper is shared by every server, so its failure alert is an operator
+// alert: it goes to one server's log channel, and the staff roles it pings and
+// the on/off switch it obeys must come from that same server. It used to read
+// the switch and roles from the home server but post into whichever server
+// happened to be first in the list — pinging role IDs that don't exist there.
 async function handleScraperSuccessOrFailure(env, scrapeFailed, error, targetGuildIds) {
-  const defaultGuildConfig = getEffectiveConfig(await getConfig(env, env.DISCORD_GUILD_ID));
-  const logChannelId = targetGuildIds.length > 0
-    ? getEffectiveConfig(await getConfig(env, targetGuildIds[0])).log_channel_id
-    : defaultGuildConfig.log_channel_id;
+  const alertGuildId = env.DISCORD_GUILD_ID || (targetGuildIds.length > 0 ? targetGuildIds[0] : '');
+  const alertConfig = getEffectiveConfig(await getConfig(env, alertGuildId));
+  const logChannelId = alertConfig.log_channel_id;
 
   if (scrapeFailed) {
-    await handleScraperFailure(env, logChannelId, defaultGuildConfig, error);
+    await handleScraperFailure(env, logChannelId, alertConfig, error);
   } else {
-    await handleScraperSuccess(env, logChannelId, defaultGuildConfig);
+    await handleScraperSuccess(env, logChannelId, alertConfig);
   }
+}
+
+// What a status change is called in DMs and voice: the page's own headline
+// (a 1-hour delay or a 2-hour early dismissal must not be read out as the
+// generic "2 Hours Late" / "3 Hours Early" key label), under the name of the
+// district the server actually follows.
+export function statusAnnouncement(statusKey, primary, cards) {
+  let label = ALL_STATUS_LABELS[statusKey] || statusKey;
+  let source = 'HCPSS';
+  if (primary && primary !== 'hcpss') {
+    const meta = getDistrictMeta(primary);
+    source = meta ? meta.name : primary.toUpperCase();
+  } else {
+    const card = alertCardOf(cards);
+    if (card && card.title) label = card.title;
+  }
+  return { label, source };
 }
 
 export async function doCheckAndPost(env, options = {}) {
@@ -290,7 +312,7 @@ export async function doCheckAndPost(env, options = {}) {
       // read a stale slot and double-fire — tolerable because the new post
       // deletes the previous one, so members never see a duplicate.
       const slotKey = `last_sched_slot:${guildId}`;
-      const slotVal = `${todayYmd} ${matchedTime}`;
+      const slotVal = `${scheduleSlotYmd(todayYmd, currentEtStr, matchedTime)} ${matchedTime}`;
       const lastSlot = await env.STATUS_KV.get(slotKey);
       if (lastSlot === slotVal) continue;
       await env.STATUS_KV.put(slotKey, slotVal);
@@ -465,6 +487,14 @@ export async function doCheckAndPost(env, options = {}) {
       }
       await env.STATUS_KV.put('last_known_status', liveStatusTextGlobal);
     }
+    // A/B days: note the day this closure applies to, every day it's in effect
+    // (history only sees the first day of a multi-day closure). One write per
+    // closure day; nothing at all on a normal day.
+    if (cards && isClosureStatus(liveStatusResult.statusKey)) {
+      const card = alertCardOf(cards);
+      const info = statusDateInfo(card && card.date, new Date());
+      try { await recordClosureDay(env, info.ymd); } catch {}
+    }
   }
 
   // Guilds with a non-HCPSS primary district track changes against their own
@@ -530,8 +560,27 @@ export async function doCheckAndPost(env, options = {}) {
   const results = [];
   const sourceLabel = isStormCheck ? 'storm-mode' : (options.source || 'unknown');
 
-  for (const guildId of activeGuildIds) {
+  // A scheduled check only targets the servers whose slot matched, but the
+  // change it detects is global: `last_known_status` now holds the new text,
+  // so no later run will ever see it as a change again. Every other server
+  // whose source changed therefore gets its change-only post (and its DMs and
+  // voice announcement) in this same run, exactly as a hook run would give it.
+  const changeOnlyGuilds = new Set();
+  if (isScheduled && !isStormCheck && (statusChanged || changedDistricts.size > 0)) {
+    const active = new Set(activeGuildIds);
+    for (const gid of targetGuildIds) {
+      if (active.has(gid)) continue;
+      const p = guildPrimaries.get(gid) || 'hcpss';
+      const srcChanged = p === 'hcpss' ? statusChanged : changedDistricts.has(p);
+      const distMap = guildDistrictChannels.get(gid);
+      const distChanged = !!distMap && Object.keys(distMap).some(d => changedDistricts.has(d));
+      if (srcChanged || distChanged) changeOnlyGuilds.add(gid);
+    }
+  }
+
+  for (const guildId of [...activeGuildIds, ...changeOnlyGuilds]) {
     const config = await getCfg(guildId);
+    const changeOnly = isStormCheck || isHook || changeOnlyGuilds.has(guildId);
 
     // Deliver updates to any configured secondary district channels
     const districtChannels = guildDistrictChannels.get(guildId);
@@ -565,13 +614,13 @@ export async function doCheckAndPost(env, options = {}) {
     // The storm-mode toggle covers hook posts too: both are "off-schedule
     // posts when the status changes", and a guild that turned that off wants
     // its posts only at the panel-scheduled times.
-    if ((isStormCheck || isHook) && config.toggle_storm_mode === false) {
+    if (changeOnly && config.toggle_storm_mode === false) {
       results.push({ guildId, ok: true, skipped: true, reason: 'Storm mode disabled' });
       continue;
     }
     const primary = guildPrimaries.get(guildId) || config.primary_district || 'hcpss';
     const guildSourceChanged = primary === 'hcpss' ? statusChanged : changedDistricts.has(primary);
-    if ((isStormCheck || isHook) && !guildSourceChanged) {
+    if (changeOnly && !guildSourceChanged) {
       results.push({ guildId, ok: true, skipped: true, reason: 'Storm check: no change for this guild\'s district' });
       continue;
     }
@@ -683,17 +732,17 @@ export async function doCheckAndPost(env, options = {}) {
       await postLog(
         env,
         logChannelId,
-        `${isStale ? '⚠️' : isStormCheck ? '🌨️' : isHook ? '📡' : '✅'} HCPSS status check posted${isStale ? ' (stale fallback — live page unreachable)' : isStormCheck ? ' (storm mode detected a status change)' : isHook ? ' (off-schedule change detected)' : ''} (source: ${sourceLabel}${options.invokerId ? `, by: <@${options.invokerId}>` : ''}) to <#${channelId}>. [Jump to Message](https://discord.com/channels/${guildId}/${channelId}/${postedMessageId})`,
+        `${isStale ? '⚠️' : isStormCheck ? '🌨️' : (isHook || changeOnlyGuilds.has(guildId)) ? '📡' : '✅'} HCPSS status check posted${isStale ? ' (stale fallback — live page unreachable)' : isStormCheck ? ' (storm mode detected a status change)' : (isHook || changeOnlyGuilds.has(guildId)) ? ' (off-schedule change detected)' : ''} (source: ${sourceLabel}${options.invokerId ? `, by: <@${options.invokerId}>` : ''}) to <#${channelId}>. [Jump to Message](https://discord.com/channels/${guildId}/${channelId}/${postedMessageId})`,
         { latency },
         guildId
       );
 
       // DM subscribers and announce in active voice channels when status actually changed.
       if (guildSourceChanged && !builtStatus.isOverride) {
-        const statusLabel = ALL_STATUS_LABELS[statusKey] || statusKey;
-        await dispatchVoiceAnnouncement(env, guildId, `HCPSS Status Update (${statusLabel})`);
+        const { label: statusLabel, source } = statusAnnouncement(statusKey, primary, cards);
+        await dispatchVoiceAnnouncement(env, guildId, `${source} Status Update (${statusLabel})`);
 
-        const dmCount = await notifySubscribers(env, guildId, builtStatus.payload.embeds);
+        const dmCount = await notifySubscribers(env, guildId, builtStatus.payload.embeds, source);
         if (dmCount > 0) {
           // A detail of the post logged just above, not its own panel entry.
           logAction(`🔔 Status change DM sent to ${dmCount} subscriber(s).`, { guildId });

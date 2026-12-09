@@ -79,6 +79,8 @@ import { handleSetupClasses, handleMapMyClass } from './mapcommands.js';
 import { handleScreenshotInteraction } from './screenshot.js';
 import { recordAnalyticsEvent } from './analytics.js';
 
+const OWNER_ONLY_COMMANDS = ['ownerpanel', 'ownerpannel', 'emergency', 'emergencyleave', 'backup-db', 'backupdb'];
+
 export async function handleInteraction(body, env, ctx) {
   if (body.type === 1) return jsonResponse({ type: 1 });
 
@@ -150,14 +152,17 @@ export async function handleInteraction(body, env, ctx) {
         }
       }
     } else if (cmdName === 'events') {
+      // Events live in calendar_event:<guild>:<date> keys; the old code read a
+      // config.calendar_events list that nothing ever wrote, so this was
+      // always empty. The option being filled in is `/events remove date`.
       try {
-        const config = await getConfig(env, guildId);
-        const events = Array.isArray(config.calendar_events) ? config.calendar_events : [];
-        for (const ev of events.slice(0, 10)) {
-          const name = `${ev.title || 'Event'} (${ev.date || 'unknown date'})`.slice(0, 100);
-          if (!focusedValue || name.toLowerCase().includes(focusedValue.toLowerCase())) {
-            choices.push({ name, value: ev.title || 'Event' });
-          }
+        const { listCalendarEvents } = await import('./calendar.js');
+        const events = await listCalendarEvents(env, guildId);
+        const q = focusedValue.toLowerCase();
+        for (const ev of events) {
+          const name = `${ev.dateStr} — ${ev.eventStr}`.slice(0, 100);
+          if (!q || name.toLowerCase().includes(q)) choices.push({ name, value: ev.dateStr });
+          if (choices.length >= 25) break;
         }
       } catch {}
     } else if (cmdName === 'manualstatus') {
@@ -226,6 +231,18 @@ export async function handleInteraction(body, env, ctx) {
   if (body.type === 2 && body.data) {
     const name = body.data.name;
 
+    // The owner's per-command tiers (everyone / staff / disabled) apply to
+    // every command. This check used to sit after the commands below, so
+    // /mapmyclass, /setupclasses, /screenshot, /notify, /myschool,
+    // /social-link, /requestannouncement and the info commands ignored it.
+    // Owner-only commands check the owner themselves.
+    if (!OWNER_ONLY_COMMANDS.includes(name)) {
+      const check = await canMemberExecuteCommand(name, body.member, env, guildId);
+      if (!check.allowed) {
+        return interactionResponse({ content: check.reason, flags: EPHEMERAL_FLAG });
+      }
+    }
+
     if (name === 'terms') return interactionResponse(runTermsCommand());
     if (name === 'privacy') return interactionResponse(runPrivacyCommand());
     if (name === 'widget') return interactionResponse(runWidgetCommand(env));
@@ -235,8 +252,9 @@ export async function handleInteraction(body, env, ctx) {
     if (name === 'social-link') return interactionResponse(await runSocialLinkCommand(body, env));
     if (name === 'setupclasses') return await handleSetupClasses(body, env);
     if (name === 'mapmyclass') {
-      env.ctx = ctx; // Hack to pass ctx to handler without changing signature
-      return await handleMapMyClass(body, env);
+      // ctx is passed explicitly: `env` is shared by every request in the
+      // isolate, so storing ctx on it let two concurrent requests swap them.
+      return await handleMapMyClass(body, env, ctx);
     }
     if (name === 'screenshot') {
       ctx.waitUntil(handleScreenshotInteraction(body, env));
@@ -371,16 +389,6 @@ export async function handleInteraction(body, env, ctx) {
         }
       })());
       return deferredInteractionResponse(true);
-    }
-
-    if (name !== 'ownerpanel' && name !== 'emergency' && name !== 'emergencyleave' && name !== 'backup-db' && name !== 'backupdb') {
-      const check = await canMemberExecuteCommand(name, body.member, env, guildId);
-      if (!check.allowed) {
-        return interactionResponse({
-          content: check.reason,
-          flags: EPHEMERAL_FLAG
-        });
-      }
     }
 
     if (name === 'status') {
@@ -681,6 +689,15 @@ export async function handleInteraction(body, env, ctx) {
   }
 
   // Announcement request approve/deny buttons.
+  // Approving or denying an announcement request is a staff action. The
+  // buttons had no check, so anyone who could see the request channel could
+  // approve or deny (and DM the requester) as if they were staff.
+  if (body.type === 3 && body.data && typeof body.data.custom_id === 'string' &&
+      /^annreq_(approve|deny)_/.test(body.data.custom_id) &&
+      !(await canUseCommands(body.member, env, guildId))) {
+    return interactionResponse({ content: '❌ Only staff can review announcement requests.', flags: EPHEMERAL_FLAG });
+  }
+
   if (body.type === 3 && body.data && typeof body.data.custom_id === 'string' && body.data.custom_id.startsWith('annreq_approve_')) {
     const targetUserId = body.data.custom_id.replace('annreq_approve_', '');
     const staffId = getInvokerId(body);

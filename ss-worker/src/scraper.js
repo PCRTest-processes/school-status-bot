@@ -230,6 +230,40 @@ export function assembleDescription(cards) {
   }).join('\n___\n\n');
 }
 
+// The card that carries the status: the first one that isn't Normal
+// Operations, else the first card. Shared by every reader so the headline a
+// surface shows always matches the status it was classified as.
+export function alertCardOf(cards) {
+  const list = Array.isArray(cards) ? cards : [];
+  return list.find(c => c && c.title && !/normal operations/i.test(c.title)) || list[0] || null;
+}
+
+// Classifies one piece of text. `strict` is for card bodies: a body is prose
+// ("buses may be delayed", "if conditions worsen, schools closed…"), so only
+// unambiguous status phrases count there. Titles are short and say the
+// status outright, so single words count — but always as whole words: a bare
+// substring test read "related" as late, "nearly" as early and "enclosed" as
+// closed.
+function classifyText(text, strict) {
+  const t = String(text || '').toLowerCase();
+  if (!t) return null;
+  if (/\bschools? and offices? (are |will be )?closed\b/.test(t)) return 'schools_and_offices_closed';
+  if (/\bschools? (are |will be |remain |will remain )?closed\b/.test(t)) return 'schools_closed';
+  const late = /\b(open|opening|start|starting|begin|beginning)s?\b[^.]{0,40}\b(late|delayed)\b/.test(t) ||
+    /\b(\d+|one|two|three|90|ninety)[- ](hours?|minutes?)\s+late\b/.test(t) ||
+    /\b(delayed opening|late opening)\b/.test(t);
+  if (late) return 'schools_open_2_hours_late';
+  const early = /\b(close|closing|dismiss|dismissing|dismissal)s?\b[^.]{0,40}\bearly\b/.test(t) ||
+    /\b(\d+|one|two|three|ninety)[- ](hours?|minutes?)\s+early\b/.test(t) ||
+    /\bearly dismissal\b/.test(t);
+  if (early) return 'schools_close_3_hours_early';
+  if (strict) return null;
+  if (/\bclosed\b|\bclosing\b|\bclosure\b/.test(t)) return 'schools_closed';
+  if (/\blate\b|\bdelay(ed|s)?\b/.test(t)) return 'schools_open_2_hours_late';
+  if (/\bearly\b/.test(t)) return 'schools_close_3_hours_early';
+  return null;
+}
+
 export function determineStatusKey(cards) {
   if (!cards || cards.length === 0) {
     return 'normal_operations';
@@ -243,33 +277,12 @@ export function determineStatusKey(cards) {
   const alertCard = cards.find(c => c.title && !/normal operations/i.test(c.title));
   if (!alertCard) return 'normal_operations';
 
-  const title = alertCard.title.toLowerCase();
-  const body = (alertCard.body || '').toLowerCase();
-
-  if (title.includes('schools and offices closed') || body.includes('schools and offices closed')) {
-    return 'schools_and_offices_closed';
-  }
-  if (title.includes('schools closed') || body.includes('schools closed')) {
-    return 'schools_closed';
-  }
-  if (title.includes('2 hours late') || title.includes('two hours late') || body.includes('2 hours late') || body.includes('two hours late')) {
-    return 'schools_open_2_hours_late';
-  }
-  if (title.includes('3 hours early') || title.includes('three hours early') || body.includes('3 hours early') || body.includes('three hours early')) {
-    return 'schools_close_3_hours_early';
-  }
-
-  if (title.includes('closed') || body.includes('closed')) {
-    return 'schools_closed';
-  }
-  if (title.includes('late') || body.includes('late') || title.includes('delay') || body.includes('delay')) {
-    return 'schools_open_2_hours_late';
-  }
-  if (title.includes('early') || body.includes('early')) {
-    return 'schools_close_3_hours_early';
-  }
-
-  return 'unknown_alert';
+  // The title decides; the body is only consulted when the title says nothing
+  // about the status (e.g. "Inclement Weather Update"). A delay card whose body
+  // mentions what happens "if schools closed later" is still a delay.
+  return classifyText(alertCard.title, false) ||
+    classifyText(alertCard.body, true) ||
+    'unknown_alert';
 }
 
 // Titles the bot knows how to classify. Anything else is either a new HCPSS
@@ -284,6 +297,13 @@ const KNOWN_TITLE_PATTERNS = [
   /3 hours early/i,
   /three hours early/i,
   /early dismissal/i,
+  /\blate\b/i,
+  /\bearly\b/i,
+  /\bon time\b/i,
+  /\bopen/i,
+  /cancel/i,
+  /dismiss/i,
+  /postpone/i,
   /delay/i,
   /clos/i,
   /virtual/i,

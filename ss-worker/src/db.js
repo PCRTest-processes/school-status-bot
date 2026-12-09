@@ -7,13 +7,15 @@
 // Automatically falls back to STATUS_KV for legacy keys not yet migrated,
 // ensuring zero-downtime backward compatibility.
 
-let _kvTableEnsured = false;
+// Per database binding, not per module: a single flag meant a second binding
+// (tests, or a preview environment) never got its table created.
+const _kvTableEnsured = new WeakSet();
 
 /**
  * Ensures the kv_store table exists in D1 SQLite.
  */
 export async function ensureKvTable(db) {
-  if (!db || _kvTableEnsured) return;
+  if (!db || _kvTableEnsured.has(db)) return;
   try {
     await db.prepare(`
       CREATE TABLE IF NOT EXISTS kv_store (
@@ -23,9 +25,42 @@ export async function ensureKvTable(db) {
       )
     `).run();
     await db.prepare('CREATE INDEX IF NOT EXISTS idx_kv_store_expires ON kv_store(expires_at)').run();
-    _kvTableEnsured = true;
+    _kvTableEnsured.add(db);
+    await repairTtlLostRows(db);
   } catch (err) {
     console.error('ensureKvTable error:', err);
+  }
+}
+
+// Keys that are only ever written with a TTL. The KV→D1 read fallback used to
+// copy such values into D1 with no expiry, so a cooldown or a cache copied
+// that way never expired (a copied context-hook cooldown would block that hook
+// for good). Any row of these families with no expiry is one of those copies:
+// dropping it just means the next reader refetches. Runs once per database.
+export const TTL_ONLY_KEY_PREFIXES = [
+  'analytics_sql_cache', 'aqi_cache', 'news_signal_cache', 'district_status_cache',
+  'email_hook_seen:', 'statuspage_error_dm', 'context_hook_cooldown:', 'kv_usage_cache',
+  'bge_outage_cache', 'pepco_outage_cache', 'pe_outage_cache', 'cf_deployments_cache',
+  'guild_names_cache', 'chart_incidents_cache', 'snowfall_forecast_cache',
+  'observed_snowfall_cache', 'storm_workflow_active', 'weather_alerts_cache'
+];
+// Kept in its own table so the marker never shows up as stored data (lists,
+// backups, /mydata, the owner stats).
+const TTL_REPAIR_MARKER = 'ttl_repair_v1';
+
+async function repairTtlLostRows(db) {
+  try {
+    await db.prepare('CREATE TABLE IF NOT EXISTS kv_migrations (name TEXT PRIMARY KEY, done_at INTEGER)').run();
+    const done = await db.prepare('SELECT 1 AS ok FROM kv_migrations WHERE name = ?').bind(TTL_REPAIR_MARKER).first();
+    if (done) return;
+    for (const prefix of TTL_ONLY_KEY_PREFIXES) {
+      await db.prepare('DELETE FROM kv_store WHERE expires_at IS NULL AND substr(key, 1, ?) = ?')
+        .bind(prefix.length, prefix).run();
+    }
+    await db.prepare('INSERT INTO kv_migrations (name, done_at) VALUES (?, ?) ON CONFLICT(name) DO NOTHING')
+      .bind(TTL_REPAIR_MARKER, Date.now()).run();
+  } catch (err) {
+    console.error('TTL repair failed:', err);
   }
 }
 
@@ -61,15 +96,14 @@ export function createD1KvAdapter(db, fallbackKv = null) {
         console.error('D1 get error:', err);
       }
 
+      // A key still only in the legacy KV namespace is served from there, and
+      // stays there until it is next written (writes land in D1). It is not
+      // copied across on read: KV's get() doesn't report the key's expiry, so
+      // a copy had none, and every cache and cooldown copied that way became
+      // permanent.
       if (fallbackKv && typeof fallbackKv.get === 'function') {
         const fallbackVal = await fallbackKv.get(key, options);
         if (fallbackVal !== null && fallbackVal !== undefined) {
-          try {
-            const strVal = typeof fallbackVal === 'object' ? JSON.stringify(fallbackVal) : String(fallbackVal);
-            await db.prepare(
-              'INSERT INTO kv_store (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING'
-            ).bind(String(key), strVal).run();
-          } catch {}
           return fallbackVal;
         }
       }
@@ -119,61 +153,81 @@ export function createD1KvAdapter(db, fallbackKv = null) {
       }
     },
 
+    // Pages through D1 and the legacy KV namespace together. Every page used
+    // to report list_complete: true and ignore the cursor, so callers that
+    // follow cursors (backups, purges, calendar listings, departed-server
+    // cleanup) silently never saw anything past the first 1,000 keys. The
+    // cursor now carries both sides' positions. A key present in both stores
+    // can be listed twice across pages; every caller tolerates that.
     async list(options = {}) {
       await ensureKvTable(db);
       const prefix = options.prefix || '';
       const limit = Math.min(Number(options.limit) || 1000, 1000);
       const nowSec = Math.floor(Date.now() / 1000);
+      const state = decodeListCursor(options.cursor);
 
-      const d1Keys = [];
-      try {
-        let stmt;
-        if (prefix) {
-          stmt = db.prepare(
+      const keys = [];
+      const seen = new Set();
+      if (!state.dd) {
+        try {
+          const stmt = db.prepare(
             `SELECT key FROM kv_store
              WHERE substr(key, 1, ?) = ?
+               AND key > ?
                AND (expires_at IS NULL OR expires_at > ?)
              ORDER BY key
              LIMIT ?`
-          ).bind(prefix.length, prefix, nowSec, limit);
-        } else {
-          stmt = db.prepare(
-            `SELECT key FROM kv_store
-             WHERE (expires_at IS NULL OR expires_at > ?)
-             ORDER BY key
-             LIMIT ?`
-          ).bind(nowSec, limit);
-        }
-        const res = await stmt.all();
-        if (res && Array.isArray(res.results)) {
-          for (const r of res.results) {
-            d1Keys.push({ name: r.key });
+          ).bind(prefix.length, prefix, state.d, nowSec, limit + 1);
+          const res = await stmt.all();
+          const rows = res && Array.isArray(res.results) ? res.results : [];
+          const page = rows.slice(0, limit);
+          for (const r of page) {
+            keys.push({ name: r.key });
+            seen.add(r.key);
           }
+          if (rows.length > limit && page.length) {
+            state.d = page[page.length - 1].key;
+          } else {
+            state.dd = true;
+          }
+        } catch (err) {
+          console.error('D1 list error:', err);
+          state.dd = true;
         }
-      } catch (err) {
-        console.error('D1 list error:', err);
       }
 
-      if (fallbackKv && typeof fallbackKv.list === 'function') {
+      if (!state.kd && fallbackKv && typeof fallbackKv.list === 'function') {
         try {
-          const fbRes = await fallbackKv.list(options);
-          if (fbRes && Array.isArray(fbRes.keys)) {
-            const seen = new Set(d1Keys.map(k => k.name));
-            for (const k of fbRes.keys) {
-              if (!seen.has(k.name)) {
-                d1Keys.push(k);
-                seen.add(k.name);
-              }
+          const fbOpts = { limit };
+          if (options.prefix) fbOpts.prefix = options.prefix;
+          if (state.k) fbOpts.cursor = state.k;
+          const fbRes = await fallbackKv.list(fbOpts);
+          for (const k of (fbRes && Array.isArray(fbRes.keys)) ? fbRes.keys : []) {
+            if (!seen.has(k.name)) {
+              keys.push(k);
+              seen.add(k.name);
             }
           }
-        } catch {}
+          if (fbRes && fbRes.list_complete === false && fbRes.cursor) {
+            state.k = fbRes.cursor;
+          } else {
+            state.kd = true;
+          }
+        } catch {
+          state.kd = true;
+        }
+      } else {
+        state.kd = true;
       }
 
-      return {
-        keys: d1Keys.slice(0, limit),
-        list_complete: true
-      };
-    }
+      const complete = state.dd && state.kd;
+      return complete
+        ? { keys, list_complete: true }
+        : { keys, list_complete: false, cursor: encodeListCursor(state) };
+    },
+
+    // The legacy namespace, for one-off migrations that must read it directly.
+    _fallback: fallbackKv
   };
 }
 
@@ -190,6 +244,106 @@ export function initEnv(env) {
     env._d1_wrapped = true;
   }
   return env;
+}
+
+// Combined D1 + KV list position. Exported for tests.
+export function encodeListCursor(state) {
+  return btoa(encodeURIComponent(JSON.stringify(state)));
+}
+
+export function decodeListCursor(cursor) {
+  const fresh = { d: '', dd: false, k: '', kd: false };
+  if (!cursor) return fresh;
+  try {
+    const s = JSON.parse(decodeURIComponent(atob(String(cursor))));
+    return {
+      d: typeof s.d === 'string' ? s.d : '',
+      dd: !!s.dd,
+      k: typeof s.k === 'string' ? s.k : '',
+      kd: !!s.kd
+    };
+  } catch {
+    return fresh;
+  }
+}
+
+// --- Atomic list/map updates ---
+//
+// Subscriber lists are one JSON value per server, updated read-modify-write:
+// two members clicking 🔔 at the same moment both read the old list and the
+// second write erased the first subscription. With D1 bound, each change is
+// one SQL statement instead, so SQLite applies them one after the other. These
+// return null without D1, and callers fall back to read-modify-write.
+
+// A key still only in the legacy KV namespace is moved into D1 first, or the
+// statement would start a fresh list and drop everyone already on it. These
+// keys have no TTL, so nothing is lost by copying.
+async function migrateKeyToD1(env, key) {
+  const db = env.DB;
+  const row = await db.prepare('SELECT 1 AS ok FROM kv_store WHERE key = ?').bind(key).first();
+  if (row) return;
+  const legacy = env.STATUS_KV && env.STATUS_KV._fallback;
+  if (!legacy || typeof legacy.get !== 'function') return;
+  const val = await legacy.get(key);
+  if (val === null || val === undefined) return;
+  await db.prepare('INSERT INTO kv_store (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING')
+    .bind(key, typeof val === 'string' ? val : JSON.stringify(val)).run();
+}
+
+async function readJsonFromD1(db, key) {
+  const row = await db.prepare('SELECT value FROM kv_store WHERE key = ?').bind(key).first();
+  if (!row) return null;
+  try { return JSON.parse(row.value); } catch { return null; }
+}
+
+// Adds `item` to the JSON array at `key` unless present or the list holds
+// `max` entries already. Returns the list afterwards, or null without D1.
+export async function atomicListAdd(env, key, item, max) {
+  if (!env || !env.DB) return null;
+  await ensureKvTable(env.DB);
+  await migrateKeyToD1(env, key);
+  await env.DB.prepare(
+    `INSERT INTO kv_store (key, value) VALUES (?1, json_array(?2))
+     ON CONFLICT(key) DO UPDATE SET value = CASE
+       WHEN EXISTS (SELECT 1 FROM json_each(kv_store.value) WHERE json_each.value = ?2) THEN kv_store.value
+       WHEN json_array_length(kv_store.value) >= ?3 THEN kv_store.value
+       ELSE json_insert(kv_store.value, '$[#]', ?2) END`
+  ).bind(key, String(item), Number(max)).run();
+  const list = await readJsonFromD1(env.DB, key);
+  return Array.isArray(list) ? list : [];
+}
+
+export async function atomicListRemove(env, key, item) {
+  if (!env || !env.DB) return null;
+  await ensureKvTable(env.DB);
+  await migrateKeyToD1(env, key);
+  await env.DB.prepare(
+    `UPDATE kv_store SET value = (
+       SELECT json_group_array(j.value) FROM json_each(kv_store.value) AS j WHERE j.value != ?2
+     ) WHERE key = ?1`
+  ).bind(key, String(item)).run();
+  const list = await readJsonFromD1(env.DB, key);
+  return Array.isArray(list) ? list : [];
+}
+
+// Sets (or, with value null, removes) one field of the JSON object at `key`.
+// Returns the object afterwards, or null without D1.
+export async function atomicMapSet(env, key, field, value) {
+  if (!env || !env.DB) return null;
+  await ensureKvTable(env.DB);
+  await migrateKeyToD1(env, key);
+  const path = `$."${String(field).replace(/"/g, '')}"`;
+  if (value === null || value === undefined) {
+    await env.DB.prepare('UPDATE kv_store SET value = json_remove(value, ?2) WHERE key = ?1')
+      .bind(key, path).run();
+  } else {
+    await env.DB.prepare(
+      `INSERT INTO kv_store (key, value) VALUES (?1, json_object(?3, ?4))
+       ON CONFLICT(key) DO UPDATE SET value = json_set(kv_store.value, ?2, ?4)`
+    ).bind(key, path, String(field).replace(/"/g, ''), String(value)).run();
+  }
+  const obj = await readJsonFromD1(env.DB, key);
+  return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
 }
 
 /**

@@ -240,7 +240,8 @@
             "name": "date",
             "description": "Date of the event to remove (YYYY-MM-DD).",
             "type": 3,
-            "required": true
+            "required": true,
+            "autocomplete": true
           }
         ]
       },
