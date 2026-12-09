@@ -147,3 +147,52 @@ test('the news watcher skips minutes outside its clock gate', async (t) => {
   assert.equal((await maybeSendBusAlerts(env, new Date(Date.parse('2026-01-07T15:03:00Z')))).sent, 0);
   assert.equal((await maybeSendBusAlerts(env, new Date(Date.parse('2026-01-07T08:02:00Z')))).sent, 0);
 });
+
+// Three fresh bus alerts with a per-run cap of two: the two OLDEST go out and
+// the marker stops at the second, so the newest is still fresh next scan.
+// Taking the newest two used to move the marker past the oldest and lose it.
+test('the news watcher keeps items over the per-run cap for the next scan', async (t) => {
+  const bodies = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (String(url).includes('/channels/')) bodies.push(JSON.parse(init.body));
+    return new Response('{}', { status: 200 });
+  });
+  const base = SCAN_TIME.getTime();
+  const items = [3, 2, 1].map(n => ({ text: `Bus route ${n} delayed this morning`, atMs: base - (4 - n) * 60000 }));
+  const kv = kvStub({
+    guild_index: JSON.stringify(['g1']),
+    'config:g1': JSON.stringify({ alert_channel_id: 'chan-1' }),
+    news_signal_cache: JSON.stringify({ at: base, signal: null, feedItems: 3, items })
+  });
+  const env = { STATUS_KV: kv, DISCORD_BOT_TOKEN: 'tok' };
+
+  await maybeSendBusAlerts(env, SCAN_TIME);
+  assert.deepEqual(bodies[0].embeds.map(e => e.description), ['Bus route 1 delayed this morning', 'Bus route 2 delayed this morning']);
+  assert.equal(kv.map.get('bus_alert_last_ms'), String(items[1].atMs));
+
+  await maybeSendBusAlerts(env, SCAN_TIME);
+  assert.deepEqual(bodies[1].embeds.map(e => e.description), ['Bus route 3 delayed this morning']);
+});
+
+// Discord caps a message's embeds at 6,000 characters in total.
+test('the news watcher keeps a multi-item post under the embed size cap', async (t) => {
+  const bodies = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (String(url).includes('/channels/')) bodies.push(JSON.parse(init.body));
+    return new Response('{}', { status: 200 });
+  });
+  const base = SCAN_TIME.getTime();
+  const long = 'x'.repeat(3800);
+  const items = [
+    { text: `Bus routes suspended ${long}`, atMs: base - 60000 },
+    { text: `Bus routes delayed ${long}`, atMs: base - 120000 }
+  ];
+  const kv = kvStub({
+    guild_index: JSON.stringify(['g1']),
+    'config:g1': JSON.stringify({ alert_channel_id: 'chan-1' }),
+    news_signal_cache: JSON.stringify({ at: base, signal: null, feedItems: 2, items })
+  });
+  await maybeSendBusAlerts({ STATUS_KV: kv, DISCORD_BOT_TOKEN: 'tok' }, SCAN_TIME);
+  const total = bodies[0].embeds.reduce((n, e) => n + e.title.length + e.description.length + e.footer.text.length, 0);
+  assert.ok(total <= 6000, `embeds total ${total} characters`);
+});

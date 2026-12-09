@@ -36,7 +36,16 @@ function guildKeys(guildId) {
     `last_storm_recap:${guildId}`,
     `alert_post_failures:${guildId}`,
     `nws_alerts_seen:${guildId}`,
-    `email_logs:${guildId}`
+    `email_logs:${guildId}`,
+    `joinlogs_config:${guildId}`,
+    `dank_channel:${guildId}`,
+    `dank_role:${guildId}`,
+    `staffapp_channel:${guildId}`,
+    `staffapp_role:${guildId}`,
+    // Legacy join-logs scan state (greeter.js): the processed set is a list
+    // of member user IDs, so it has to go with the rest.
+    `joinlogs_legacy_done_v3:${guildId}`,
+    `joinlogs_processed_v3:${guildId}`
   ];
 }
 
@@ -44,7 +53,10 @@ function guildKeys(guildId) {
 function guildPrefixes(guildId) {
   return [
     `calendar_event:${guildId}:`,
-    `greeted:${guildId}:`
+    `greeted:${guildId}:`,
+    `dank_applied:${guildId}:`,
+    `staffapp_applied:${guildId}:`,
+    `social_hook:${guildId}:`
   ];
 }
 

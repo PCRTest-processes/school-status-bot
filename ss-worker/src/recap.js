@@ -67,20 +67,30 @@ export async function maybeSendYearRecap(env) {
   }
   if (!wanting.length) return { sent: 0 };
 
-  const history = await getStatusHistory(env);
-  const yearStats = computeIncidentStats(history, now);
-  const yearly = await getYearlyStats(env, history);
-  const prevLabel = Object.keys(yearly).filter(l => l < currentLabel).sort().pop() || null;
-  const prevYear = prevLabel ? yearly[prevLabel] : null;
-
-  const description =
-    `School's (almost) out — here's how **${currentLabel}** went:\n\n` +
-    buildRecapLines(yearStats, prevLabel, prevYear) +
-    `\n\nHave a great summer! ☀️ The bot keeps watching year-round.`;
+  // Guilds following a neighboring district get that district's own history
+  // (check.js records district changes under status_history:<id>), not
+  // Howard's. One description per distinct district.
+  const descriptions = new Map();
+  const descriptionFor = async (districtId) => {
+    if (!descriptions.has(districtId)) {
+      const histId = districtId === 'hcpss' ? '' : districtId;
+      const history = await getStatusHistory(env, histId);
+      const yearStats = computeIncidentStats(history, now);
+      const yearly = await getYearlyStats(env, history, histId);
+      const prevLabel = Object.keys(yearly).filter(l => l < currentLabel).sort().pop() || null;
+      const prevYear = prevLabel ? yearly[prevLabel] : null;
+      descriptions.set(districtId,
+        `School's (almost) out — here's how **${currentLabel}** went:\n\n` +
+        buildRecapLines(yearStats, prevLabel, prevYear) +
+        `\n\nHave a great summer! ☀️ The bot keeps watching year-round.`);
+    }
+    return descriptions.get(districtId);
+  };
 
   let sent = 0;
   const token = env.DISCORD_BOT_TOKEN;
   for (const { gid, cfg } of wanting) {
+    const description = await descriptionFor(cfg.primary_district || 'hcpss');
     // Mark before posting so a delayed cron tick can't double-post.
     await env.STATUS_KV.put(`last_recap_year:${gid}`, currentLabel);
 

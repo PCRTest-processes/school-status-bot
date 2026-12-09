@@ -86,13 +86,16 @@ export default {
       }
       if (url.pathname === '/api/status' || url.pathname === '/status.json') {
         try {
-          const { getStatusCards } = await import('./scraper.js');
+          const { getStatusCards, determineStatusKey } = await import('./scraper.js');
+          const { formatYmdNY } = await import('./timeutil.js');
           const { getABDay, formatABDayLine } = await import('./abday.js');
           const { getDistrictMeta, getDistrictStatuses, DISTRICT_STATUS_LABELS } = await import('./districts.js');
 
           const district = (url.searchParams.get('district') || 'hcpss').toLowerCase();
           const now = new Date();
-          const todayYmd = now.toISOString().split('T')[0];
+          // Eastern calendar date: the UTC date rolls over at 7-8 PM ET, which
+          // reported tomorrow's date and A/B day every evening.
+          const todayYmd = formatYmdNY(now);
 
           if (district !== 'hcpss') {
             const distStatuses = await getDistrictStatuses(env);
@@ -130,15 +133,18 @@ export default {
             cards = Array.isArray(res) ? res : (Array.isArray(res?.cards) ? res.cards : []);
           } catch {}
 
-          const activeCard = cards[0] || null;
+          // Scraped cards are { date, title, body } — they carry no statusKey or
+          // status field, so reading those always reported Normal Operations,
+          // even on a closure day. Classify them the same way the posts do.
+          const activeCard = cards.find(c => c && c.title && !/normal operations/i.test(c.title)) || cards[0] || null;
           const abDay = getABDay(todayYmd);
 
           const payload = {
             ok: true,
             district: 'hcpss',
             districtName: 'Howard County Public Schools (HCPSS)',
-            status: activeCard?.statusKey || 'normal_operations',
-            statusText: activeCard?.status || 'Normal Operations',
+            status: determineStatusKey(cards),
+            statusText: (activeCard && activeCard.title) || 'Normal Operations',
             date: activeCard?.date || todayYmd,
             abDay: abDay || null,
             abDayLine: formatABDayLine(abDay) || 'No A/B day scheduled today',
@@ -272,18 +278,6 @@ export default {
         }
       }
 
-      if (url.pathname === '/api/log' && request.method === 'POST') {
-        try {
-          const body = await request.json();
-          if (body.guild_id && body.message) {
-            await logAction(env, body.guild_id, `🎵 [Music Bot] ${body.message}`);
-          }
-          return jsonResponse({ success: true });
-        } catch (err) {
-          return new Response('Error logging', { status: 500 });
-        }
-      }
-
       if (url.pathname === '/api/temp_dj') {
         const guildId = url.searchParams.get('guild_id');
         const userId = url.searchParams.get('user_id');
@@ -337,6 +331,21 @@ export default {
     // use: one KV write per changed source, no delete, and no outbound fetch.
     // This supersedes /context-hook (kept below for the older watcher build,
     // which stays deployed until the new script is pasted into Apps Script).
+
+    // The music bot (ss-greeter) reports its actions here. This used to sit
+    // inside the GET branch behind a `method === 'POST'` check, so it could
+    // never match and every music-bot log line was dropped with a 403.
+    if (url.pathname === '/api/log') {
+      try {
+        const body = await request.json();
+        if (body && body.guild_id && body.message) {
+          logAction(`🎵 [Music Bot] ${String(body.message).slice(0, 500)}`, { guildId: String(body.guild_id) });
+        }
+        return jsonResponse({ success: true });
+      } catch (err) {
+        return new Response('Error logging', { status: 500 });
+      }
+    }
 
     if (url.pathname === '/social-hook') {
       const guildId = url.searchParams.get('guild_id');
@@ -446,9 +455,10 @@ export default {
         if (postResp.ok) posted++;
       }
 
-      // Log it
-      const { logAction } = await import('./actionlog.js');
-      ctx.waitUntil(logAction(env, guildId, `📢 Forwarded ${posted} social post(s) to <#${channelId}>`));
+      // logAction is synchronous and takes (message, { guildId }); it was
+      // called as (env, guildId, message), which logged "[object Object]" and
+      // handed waitUntil a non-promise.
+      logAction(`📢 Forwarded ${posted} social post(s) to <#${channelId}>`, { guildId });
 
       return jsonResponse({ success: true, posted });
     }

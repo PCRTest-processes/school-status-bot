@@ -32,10 +32,19 @@ export async function deleteCalendarEvent(env, guildId, ymd) {
 // events, sorted by date. A guild-scoped event wins over a legacy one on the
 // same date.
 export async function listCalendarEvents(env, guildId) {
-  const listResult = await env.STATUS_KV.list({ prefix: 'calendar_event:' });
+  // KV list returns at most 1,000 keys per page, and this prefix spans every
+  // guild's events. Reading only the first page silently dropped events once
+  // the bot-wide total passed 1,000, so follow the cursor.
+  const keys = [];
+  let cursor = undefined;
+  do {
+    const listResult = await env.STATUS_KV.list({ prefix: 'calendar_event:', cursor });
+    keys.push(...(listResult.keys || []));
+    cursor = listResult.list_complete ? undefined : listResult.cursor;
+  } while (cursor);
   const byDate = new Map();
 
-  for (const key of listResult.keys) {
+  for (const key of keys) {
     const rest = key.name.slice('calendar_event:'.length);
     let dateStr = null;
     let scoped = false;

@@ -1309,6 +1309,17 @@ export async function handleInteraction(body, env, ctx) {
     return interactionResponse({ content: '❌ Unknown action.', flags: EPHEMERAL_FLAG });
   }
 
+  // Join-log review buttons are staff actions (they grant roles, set
+  // nicknames, and DM members), but had no permission check: anyone who could
+  // see the join-log channel could approve themselves or anyone else. The
+  // member-side buttons (join_userfill_start_, join_wrong_) live in DMs and
+  // stay open.
+  if (body.type === 3 && body.data && typeof body.data.custom_id === 'string' &&
+      /^join_(bot|fill|ask|approve|deny)_/.test(body.data.custom_id) &&
+      !(await canUseCommands(body.member, env, guildId))) {
+    return interactionResponse({ content: '❌ You do not have permission to review join logs.', flags: EPHEMERAL_FLAG });
+  }
+
   if (body.type === 3 && body.data && typeof body.data.custom_id === 'string' && body.data.custom_id.startsWith('join_bot_')) {
     const parts = body.data.custom_id.split('_');
     const targetUserId = parts[2];

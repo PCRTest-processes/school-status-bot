@@ -210,7 +210,13 @@ export async function maybeSendHeadsUp(env) {
     if (fields.length) embed.fields = fields;
 
     const pingsEnabled = cfg.toggle_pings !== false;
-    const roleIds = pingsEnabled && Array.isArray(cfg.ping_role_ids) ? cfg.ping_role_ids : [];
+    // ping_role_ids is an object keyed by alert category since the ping-roles
+    // expansion (getEffectiveConfig migrates the legacy flat array into
+    // `default`), so the old Array.isArray check never matched and the
+    // heads-up never pinged anyone.
+    const pingMap = cfg.ping_role_ids && typeof cfg.ping_role_ids === 'object' ? cfg.ping_role_ids : {};
+    const defaultRoles = Array.isArray(pingMap) ? pingMap : pingMap.default;
+    const roleIds = pingsEnabled && Array.isArray(defaultRoles) ? defaultRoles : [];
     const content = roleIds.length ? roleIds.map(id => `<@&${id}>`).join(' ') : '';
 
     try {

@@ -24,6 +24,11 @@ import { dispatchVoiceAnnouncement } from './voice.js';
 
 export async function handleModalSubmit(body, env, ctx, guildId) {
   if (body.data && typeof body.data.custom_id === 'string' && body.data.custom_id.startsWith('join_modal_')) {
+    // The staff "fill in information" modal grants a role; check the
+    // submitter too, not only the button that opened it.
+    if (!(await canUseCommands(body.member, env, guildId))) {
+      return interactionResponse({ content: '❌ You do not have permission to review join logs.', flags: EPHEMERAL_FLAG });
+    }
     const parts = body.data.custom_id.split('_');
     const targetUserId = parts[2];
     const giveRole = parts[3];

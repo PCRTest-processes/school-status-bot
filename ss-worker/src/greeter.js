@@ -485,7 +485,7 @@ export async function checkLegacyJoinLogs(env) {
       // If we got through everyone without hitting the limit, mark this guild done.
       if (!hitLimit) {
         await env.STATUS_KV.put(doneKey, '1');
-        logAction(env, guildId, `📋 Legacy join-logs scan complete. Posted ${posted} card(s).`);
+        logAction(`📋 Legacy join-logs scan complete. Posted ${posted} card(s).`, { guildId });
       } else {
         console.log(`LegacyJoinLogs: Hit limit (${MAX_POSTS_PER_RUN}) for guild ${guildId}, will continue next tick.`);
       }

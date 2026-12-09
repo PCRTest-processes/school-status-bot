@@ -122,8 +122,14 @@ async function handleScraperFailure(env, logChannelId, config, error) {
 async function handleScraperSuccess(env, logChannelId, config) {
   const failures = Number(await env.STATUS_KV.get('scraper_failures_count') || 0);
   if (failures === 0) {
-    // A clean scrape also clears a drift incident.
-    try { await env.STATUS_KV.delete('scraper_drift_alerted'); } catch {}
+    // A clean scrape also clears a drift incident. Read first: deletes share
+    // the 1,000/day quota, and this used to spend one on every clean scrape
+    // whether or not an incident was open.
+    try {
+      if (await env.STATUS_KV.get('scraper_drift_alerted')) {
+        await env.STATUS_KV.delete('scraper_drift_alerted');
+      }
+    } catch {}
     return;
   }
 
@@ -649,8 +655,13 @@ export async function doCheckAndPost(env, options = {}) {
         continue;
       }
 
-      // A successful post ends any broken-channel failure streak.
-      await env.STATUS_KV.delete(`alert_post_failures:${guildId}`).catch(() => {});
+      // A successful post ends any broken-channel failure streak. Only spend a
+      // delete (1,000/day quota) when a streak is actually recorded.
+      try {
+        if (await env.STATUS_KV.get(`alert_post_failures:${guildId}`)) {
+          await env.STATUS_KV.delete(`alert_post_failures:${guildId}`);
+        }
+      } catch {}
 
       const postedMessage = await postResult.json();
       postedMessageId = postedMessage.id;

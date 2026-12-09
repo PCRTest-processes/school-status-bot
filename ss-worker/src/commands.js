@@ -12,7 +12,7 @@ import { refreshPanelMessage } from './panel.js';
 import { doCheckAndPost, maybePushMemberCheckChange } from './check.js';
 import { footerWithCheckedAt, buildStatusPayload } from './embeds.js';
 import { getCalendarEvent, putCalendarEvent, deleteCalendarEvent, listCalendarEvents } from './calendar.js';
-import { noSchoolReason, calendarExhaustion } from './session.js';
+import { noSchoolReason, calendarExhaustion, addDaysYmd } from './session.js';
 import { getSourceHealth, formatSourceHealth } from './sourcehealth.js';
 import { getActiveWeatherAlerts, getCachedWeatherAlerts, formatWeatherAlertLines, hasStormAlert, DEFAULT_NWS_ZONE } from './weather.js';
 import { computeClosureOutlook, formatOutlookLines, OUTLOOK_LEVELS } from './outlook.js';
@@ -40,12 +40,16 @@ export async function runCalendarCommand(env, guildId = '') {
     } catch {}
   }
 
+  // Step by calendar day, not by 24 hours: late on the night before the
+  // spring DST change, now + 24h lands two calendar days ahead and skipped a day.
+  const todayYmd = formatYmdNY(checkedAt);
   for (let i = 0; i < 7; i++) {
-    const d = new Date(checkedAt.getTime() + i * 24 * 60 * 60 * 1000);
-    const ymd = formatYmdNY(d);
+    const ymd = addDaysYmd(todayYmd, i);
     const event = dynamicByDate[ymd] || SCHOOL_CALENDAR_EVENTS[ymd];
     if (event) {
-      events.push({ ymd, dateStr: formatStatusDate(d), event });
+      const [y, m, d] = ymd.split('-').map(Number);
+      // Noon UTC is the same calendar day in Eastern time.
+      events.push({ ymd, dateStr: formatStatusDate(new Date(Date.UTC(y, m - 1, d, 12))), event });
     }
   }
 
@@ -441,10 +445,21 @@ export async function runHistoryCommand(env, guildId = '') {
   if (history.length === 0) {
     embed.description = 'No status history recorded yet. History starts recording on changes.';
   } else {
-    embed.description = history.slice(0, 10).map((h, index) => {
+    // Each entry is a full status post, so ten long ones ran past Discord's
+    // 4,096-character description limit and the reply was rejected outright.
+    // Clamp each entry and stop adding entries once the budget is spent.
+    const SEP = '\n\n___\n\n';
+    const BUDGET = 4000;
+    let description = '';
+    history.slice(0, 10).forEach((h, index) => {
       const timeStr = formatCheckedAt(new Date(h.timestamp));
-      return `**#${index + 1} - ${h.date || 'Unknown Date'}**\n*Detected at: ${timeStr}*\n${h.status}`;
-    }).join('\n\n___\n\n');
+      let status = String(h.status || '');
+      if (status.length > 600) status = `${status.slice(0, 599).trimEnd()}…`;
+      const entry = `**#${index + 1} - ${h.date || 'Unknown Date'}**\n*Detected at: ${timeStr}*\n${status}`;
+      const next = description ? `${description}${SEP}${entry}` : entry;
+      if (next.length <= BUDGET) description = next;
+    });
+    embed.description = description;
   }
 
   return {
@@ -812,6 +827,15 @@ export async function runStatsCommand(env, guildId = '') {
   };
 }
 
+// True for a YYYY-MM-DD string naming a date that exists. Exported for tests.
+export function isRealYmd(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ''));
+  if (!m) return false;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
+
 export async function runEventsCommand(body, env) {
   const options = body && body.data && body.data.options;
   const sub = Array.isArray(options) && options[0] && options[0].type === 1 ? options[0] : null;
@@ -827,15 +851,26 @@ export async function runEventsCommand(body, env) {
     const dateStr = (dateRaw ? String(dateRaw) : '').trim();
     const eventStr = (eventRaw ? String(eventRaw) : '').trim();
 
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    // The format check alone let impossible dates like 2026-02-30 or
+    // 2026-13-01 through: stored, listed, and never matched by any real day.
+    if (!isRealYmd(dateStr)) {
       await updateInteractionOriginal(env, body.token, {
-        content: '❌ Invalid date format. Please use `YYYY-MM-DD` (e.g. `2026-12-25`).',
+        content: '❌ Invalid date. Please use a real date in `YYYY-MM-DD` format (e.g. `2026-12-25`).',
         embeds: []
       });
       return;
     }
 
-    await putCalendarEvent(env, guildId, dateStr, eventStr);
+    // An empty event is stored as '', which every reader treats as "no event".
+    if (!eventStr) {
+      await updateInteractionOriginal(env, body.token, {
+        content: '❌ Please describe the event.',
+        embeds: []
+      });
+      return;
+    }
+
+    await putCalendarEvent(env, guildId, dateStr, eventStr.slice(0, 200));
 
     logAction(`Calendar event added: **${dateStr}** - *${eventStr}*${invokerId ? ` by <@${invokerId}>` : ''}.`, { guildId });
 
@@ -900,7 +935,20 @@ export async function runEventsCommand(body, env) {
     if (events.length === 0) {
       embed.description = 'No dynamic calendar events configured. Events added via `/events add` will show up here.';
     } else {
-      embed.description = events.map(e => `• **${e.dateStr}**: ${e.eventStr}`).join('\n');
+      // Clamp: the list grows with every event ever added, and past 4,096
+      // characters Discord rejects the edit, leaving the reply stuck on
+      // "thinking…".
+      const lines = events.map(e => `• **${e.dateStr}**: ${e.eventStr}`);
+      let description = '';
+      let shown = 0;
+      for (const line of lines) {
+        const next = description ? `${description}\n${line}` : line;
+        if (next.length > 3900) break;
+        description = next;
+        shown++;
+      }
+      if (shown < lines.length) description += `\n…and ${lines.length - shown} more.`;
+      embed.description = description;
     }
 
     await updateInteractionOriginal(env, body.token, {

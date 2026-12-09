@@ -79,8 +79,18 @@ function hexToUint8(hex) {
   return out;
 }
 
-export async function verifyDiscordRequest(rawBody, signatureHex, timestamp, publicKeyHex) {
+// Discord signs the timestamp along with the body, but a valid signature stays
+// valid forever: without an age check, a captured request (an approve click,
+// a config change) could be replayed later and would verify. Discord delivers
+// within seconds, so five minutes either way is generous.
+const MAX_INTERACTION_SKEW_SECONDS = 300;
+
+export async function verifyDiscordRequest(rawBody, signatureHex, timestamp, publicKeyHex, nowMs = Date.now()) {
   try {
+    const tsSec = Number(timestamp);
+    if (!Number.isFinite(tsSec) || Math.abs(nowMs / 1000 - tsSec) > MAX_INTERACTION_SKEW_SECONDS) {
+      return false;
+    }
     const sig = hexToUint8(signatureHex);
     const pub = hexToUint8(publicKeyHex);
     const enc = new TextEncoder();
@@ -222,7 +232,10 @@ export async function dmUser(env, userId, content) {
     if (!chResp.ok) return false;
     const dmChannel = await chResp.json();
 
-    await discordFetch(`https://discord.com/api/v10/channels/${dmChannel.id}/messages`, {
+    // Report the send's real outcome: this used to return true whenever the
+    // DM channel opened, even when the message itself was refused (closed
+    // DMs, blocked bot), so callers counted failed DMs as delivered.
+    const msgResp = await discordFetch(`https://discord.com/api/v10/channels/${dmChannel.id}/messages`, {
       method: 'POST',
       headers: {
         Authorization: `Bot ${env.DISCORD_BOT_TOKEN}`,
@@ -230,7 +243,7 @@ export async function dmUser(env, userId, content) {
       },
       body: JSON.stringify({ content: String(content).slice(0, 2000) })
     });
-    return true;
+    return !!(msgResp && msgResp.ok);
   } catch (e) {
     console.error(`dmUser to ${userId} failed:`, e);
     return false;

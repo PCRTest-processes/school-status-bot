@@ -25,6 +25,8 @@ const LAST_POSTED_KEY = 'bus_alert_last_ms';
 const ACTIVITY_LAST_KEY = 'activity_alert_last_ms';
 const SCHOOL_NOTICE_LAST_KEY = 'school_notice_last_ms';
 const MAX_POSTS_PER_RUN = 2;
+// Discord's 6,000-character cap across all embeds in one message, with margin.
+const EMBEDS_CHAR_BUDGET = 5800;
 
 // Only scan while buses actually run and families are awake.
 export const BUS_ALERT_START_HOUR = 5;
@@ -101,23 +103,28 @@ export async function maybeSendBusAlerts(env, now = new Date()) {
   const items = await getRecentNewsItems(env);
   if (!Array.isArray(items) || !items.length) return { sent: 0 };
 
-  // parseRssItems returns newest first; post oldest first so channels read in order.
+  // parseRssItems returns newest first; post oldest first so channels read in
+  // order. Take the OLDEST unposted items: the marker below advances to the
+  // newest one posted, so anything over the per-run cap is picked up next
+  // scan. Taking the newest N (the old behavior) moved the marker past the
+  // older ones and dropped them for good.
+  const oldestFresh = (pred, lastMs) => items
+    .filter(i => pred(i) && i.atMs > lastMs)
+    .sort((a, b) => a.atMs - b.atMs)
+    .slice(0, MAX_POSTS_PER_RUN);
+
   const lastBusMs = Number(await env.STATUS_KV.get(LAST_POSTED_KEY) || 0);
-  const freshBus = items.filter(i => classifyBusAlert(i.text) && i.atMs > lastBusMs)
-    .slice(0, MAX_POSTS_PER_RUN)
-    .reverse();
+  const freshBus = oldestFresh(i => classifyBusAlert(i.text), lastBusMs);
 
   // Each item lands in exactly one category: bus beats activity beats school.
   const lastActivityMs = Number(await env.STATUS_KV.get(ACTIVITY_LAST_KEY) || 0);
-  const freshActivity = items.filter(i =>
-    !classifyBusAlert(i.text) && classifyActivityAlert(i.text) && i.atMs > lastActivityMs
-  ).slice(0, MAX_POSTS_PER_RUN).reverse();
+  const freshActivity = oldestFresh(i =>
+    !classifyBusAlert(i.text) && classifyActivityAlert(i.text), lastActivityMs);
 
   const lastSchoolMs = Number(await env.STATUS_KV.get(SCHOOL_NOTICE_LAST_KEY) || 0);
-  const freshSchool = items.filter(i =>
+  const freshSchool = oldestFresh(i =>
     !classifyBusAlert(i.text) && !classifyActivityAlert(i.text) &&
-    classifySchoolNotice(i.text) && i.atMs > lastSchoolMs
-  ).slice(0, MAX_POSTS_PER_RUN).reverse();
+    classifySchoolNotice(i.text), lastSchoolMs);
 
   if (!freshBus.length && !freshActivity.length && !freshSchool.length) return { sent: 0 };
 
@@ -188,6 +195,16 @@ export async function maybeSendBusAlerts(env, now = new Date()) {
       }
     }
     if (!embeds.length) continue;
+
+    // Discord rejects a message whose embeds total more than 6,000 characters.
+    // Items run up to 3,900 characters each and up to six can share a post, so
+    // two long items alone used to 400 the whole message — after the markers
+    // above had already advanced, losing every item in it. Split the budget.
+    const perEmbed = Math.floor(EMBEDS_CHAR_BUDGET / embeds.length);
+    for (const e of embeds) {
+      const room = perEmbed - e.title.length - e.footer.text.length;
+      if (e.description.length > room) e.description = e.description.slice(0, Math.max(0, room - 1)) + '…';
+    }
 
     try {
       const resp = await discordFetch(`https://discord.com/api/v10/channels/${cfg.alert_channel_id}/messages`, {
