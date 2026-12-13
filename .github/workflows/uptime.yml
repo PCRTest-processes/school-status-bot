@@ -72,7 +72,7 @@ permissions:
   issues: write
 
 env:
-  HEALTH_URL: https://ss-worker.kodymcmonagle808.workers.dev/health
+  HEALTH_URL: https://school-status.plugtopower.com/health
   ISSUE_TITLE: Worker health check failing
   MAX_CRON_AGE_MINUTES: 75
 

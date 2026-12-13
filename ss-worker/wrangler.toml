@@ -3,6 +3,11 @@ main = "src/index.js"
 compatibility_date = "2026-07-09"
 compatibility_flags = ["nodejs_compat"]
 
+# The bot's address (Discord interactions, /health, the links it posts). The
+# workers.dev address keeps working too, for anything not moved over yet.
+workers_dev = true
+routes = [{ pattern = "school-status.plugtopower.com", custom_domain = true }]
+
 # Workers Logs is where every action the Worker takes is recorded (the ACT|
 # lines from src/actionlog.js). It costs nothing — unlike KV — and it is
 # readable over the Cloudflare API, which is what showLogs() in
@@ -43,7 +48,7 @@ KV_NAMESPACE_ID = "f0ecd441d95a4cbca41035b619a94705"
 # webhook, not this hostname, so it can't be inferred at click time. If the
 # Worker moves to a custom domain, change it here — a wrong value produces a
 # dead link, and an empty one makes the panel say the page isn't configured.
-PUBLIC_BASE_URL = "https://ss-worker.kodymcmonagle808.workers.dev"
+PUBLIC_BASE_URL = "https://school-status.plugtopower.com"
 AI_GATEWAY_ID = "school-status-gateway"
 
 [[kv_namespaces]]

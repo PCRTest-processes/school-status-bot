@@ -78,7 +78,7 @@ The deploy script reuses an existing HCPSS KV namespace when one is present so t
 Set the Worker URL as your Discord Application Interactions Endpoint URL:
 
 ```text
-https://ss-worker.kodymcmonagle808.workers.dev
+https://school-status.plugtopower.com
 ```
 
 Discord Developer Portal path:
@@ -97,14 +97,14 @@ PowerShell example:
 
 ```powershell
 $headers = @{ Authorization = "Bearer YOUR_MANUAL_TRIGGER_TOKEN" }
-Invoke-WebRequest -Method POST "https://ss-worker.kodymcmonagle808.workers.dev" -Headers $headers
+Invoke-WebRequest -Method POST "https://school-status.plugtopower.com" -Headers $headers
 ```
 
 You can also use the explicit header:
 
 ```powershell
 $headers = @{ "x-manual-trigger-token" = "YOUR_MANUAL_TRIGGER_TOKEN" }
-Invoke-WebRequest -Method POST "https://ss-worker.kodymcmonagle808.workers.dev" -Headers $headers
+Invoke-WebRequest -Method POST "https://school-status.plugtopower.com" -Headers $headers
 ```
 
 ## Push-Based Watchers (optional)
@@ -147,7 +147,7 @@ Setup steps are in the comment at the top of the script file.
 ## Health Check
 
 ```text
-GET https://ss-worker.kodymcmonagle808.workers.dev/health
+GET https://school-status.plugtopower.com/health
 ```
 
 The health check returns JSON with the Worker name, timestamp, whether the manual trigger token is configured, the number of served guilds, the current scraper failure streak, and the last status-change timestamp.

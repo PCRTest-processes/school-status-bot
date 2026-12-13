@@ -52,7 +52,7 @@
 //   1. Go to https://script.google.com → New project, name it "nws-alert-watcher".
 //   2. Replace the default Code.gs content with this file.
 //   3. Project Settings (gear icon) → Script Properties → add:
-//        WORKER_URL       = https://ss-worker.kodymcmonagle808.workers.dev
+//        WORKER_URL       = https://school-status.plugtopower.com
 //        NWS_HOOK_SECRET  = <the same secret you set on the Worker/GitHub>
 //      Optional, only needed for showLogs() — see that function's comment:
 //        CF_ACCOUNT_ID    = <your Cloudflare account id>

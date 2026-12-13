@@ -963,7 +963,7 @@ musicPlayer.on(AudioPlayerStatus.Buffering, () => {
   console.log('⏳ AudioPlayer buffering...');
 });
 
-const WORKER_URL = process.env.WORKER_URL || 'https://ss-worker.kodymcmonagle808.workers.dev';
+const WORKER_URL = process.env.WORKER_URL || 'https://school-status.plugtopower.com';
 const configCache = new Map();
 const configCacheTime = new Map();
 
@@ -1145,7 +1145,7 @@ client.once('ready', async () => {
   let presenceIndex = 0;
   async function updateBotPresence() {
     try {
-      const workerUrl = process.env.WORKER_URL || 'https://ss-worker.kodymcmonagle808.workers.dev';
+      const workerUrl = process.env.WORKER_URL || 'https://school-status.plugtopower.com';
       let abDayText = 'A/B Day';
       let statusText = 'Normal Operations';
       try {

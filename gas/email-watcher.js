@@ -9,7 +9,7 @@
 //   1. Go to https://script.google.com → New project, name it "HCPSS Email Watcher".
 //   2. Replace the default Code.gs content with this entire file.
 //   3. Project Settings (gear icon ⚙️) → Script Properties → add:
-//        WORKER_URL      = https://ss-worker.kodymcmonagle808.workers.dev
+//        WORKER_URL      = https://school-status.plugtopower.com
 //        NWS_HOOK_SECRET = chs_hook_82a93f1d4b
 //      Optional:
 //        EMAIL_QUERY     = from:no-reply@hcpss.org (Centennial OR CHS)

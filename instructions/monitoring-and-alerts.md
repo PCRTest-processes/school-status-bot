@@ -10,7 +10,7 @@ The live `/health` endpoint is unreachable, unhealthy, or the cron heartbeat
 is older than 40 minutes (the cron has stopped firing). **This is the
 most urgent alert** — status posts are not going out.
 
-- Open <https://ss-worker.kodymcmonagle808.workers.dev/health> yourself.
+- Open <https://school-status.plugtopower.com/health> yourself.
   - Unreachable → check the Cloudflare dashboard (Workers → ss-worker)
     for errors or a paused worker; a redeploy (push to `main` or re-run the
     last deploy) usually revives it.
