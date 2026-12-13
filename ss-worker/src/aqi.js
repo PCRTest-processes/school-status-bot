@@ -26,7 +26,7 @@ export async function clearAqiCaches(env) {
   }
 }
 const FETCH_TIMEOUT_MS = 8000;
-const UA = 'school-status-bot (github.com/kodymcmonagle808-cmd/school-status-bot)';
+const UA = 'school-status-bot (github.com/PCRTest-processes/school-status-bot)';
 
 // Post from 6:30 AM ET — after the morning forecast is out, before school
 // (and morning practice) starts.

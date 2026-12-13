@@ -15,7 +15,7 @@ import { CHART_INCIDENTS_URL, parseChartIncidents } from '../src/roads.js';
 import { COUNTY_REPORTING_AREAS, worstAqiToday } from '../src/aqi.js';
 import { LSR_PRODUCT_LIST_URL, parseLocalStormReports } from '../src/snowfall.js';
 
-const UA = 'school-status-bot canary (github.com/kodymcmonagle808-cmd/school-status-bot)';
+const UA = 'school-status-bot canary (github.com/PCRTest-processes/school-status-bot)';
 const TIMEOUT_MS = 15000;
 
 function timeoutSignal(ms) {

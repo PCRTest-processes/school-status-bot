@@ -1488,7 +1488,7 @@ export async function handlePanelComponent(body, env, ctx, guildId) {
         let nwsStatus = 'OK';
         try {
           const res = await fetch('https://api.weather.gov/alerts/active/zone/MDC027', {
-            headers: { 'User-Agent': 'school-status-bot (github.com/kodymcmonagle808-cmd/school-status-bot)' }
+            headers: { 'User-Agent': 'school-status-bot (github.com/PCRTest-processes/school-status-bot)' }
           });
           const alerts = res.ok ? ((await res.json()).features?.length || 0) : 0;
           nwsStatus = `${res.status} OK (${Date.now() - startN}ms, ${alerts} active alerts)`;

@@ -82,7 +82,7 @@ var NWS_ZONES = [
   'MDC033'  // Prince George's
 ];
 
-var NWS_USER_AGENT = 'school-status-bot gas watcher (github.com/kodymcmonagle808-cmd/school-status-bot)';
+var NWS_USER_AGENT = 'school-status-bot gas watcher (github.com/PCRTest-processes/school-status-bot)';
 
 var HCPSS_STATUS_URL = 'https://status.hcpss.org';
 

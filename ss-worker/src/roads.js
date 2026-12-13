@@ -11,7 +11,7 @@ const ROADS_CACHE_KEY = 'chart_incidents_cache';
 const ROADS_CACHE_TTL_SECONDS = 600;
 const FETCH_TIMEOUT_MS = 8000;
 
-const UA = 'school-status-bot (github.com/kodymcmonagle808-cmd/school-status-bot)';
+const UA = 'school-status-bot (github.com/PCRTest-processes/school-status-bot)';
 
 export const MAX_ROAD_LINES = 2;
 

@@ -13,7 +13,7 @@ const OUTAGE_CACHE_KEY = 'bge_outage_cache';
 const OUTAGE_CACHE_TTL_SECONDS = 600;
 const FETCH_TIMEOUT_MS = 8000;
 
-const UA = 'school-status-bot (github.com/kodymcmonagle808-cmd/school-status-bot)';
+const UA = 'school-status-bot (github.com/PCRTest-processes/school-status-bot)';
 
 // Kubra stormcenter deployments (the platform behind Pepco's and
 // FirstEnergy's outage maps). The instance/view IDs are stable per utility;
