@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { shouldSendHeadsUp, parseHeadsUpState, shouldEscalate, HEADS_UP_LEVELS, HEADS_UP_TIME,
-  headsUpMessageValue, parseHeadsUpMessage, clearStaleHeadsUp } from '../src/headsup.js';
+  headsUpMessageValue, parseHeadsUpMessage, clearStaleHeadsUp, headsUpPingRoles } from '../src/headsup.js';
 
 test('shouldSendHeadsUp fires only on high/very_high outlook with normal operations', () => {
   assert.equal(shouldSendHeadsUp({ level: 'high' }, 'normal_operations'), true);
@@ -102,4 +102,12 @@ test('a heads-up already deleted by hand still clears; a failed delete is kept f
   t = fakeEnv({ 'headsup_msg:g1': '2027-01-20|111|222' }, 500);
   assert.equal(await clearStaleHeadsUp(t.env, 'g1', '2027-01-21'), false);
   assert.equal(t.kv.get('headsup_msg:g1'), '2027-01-20|111|222', 'kept so the next status post retries');
+});
+
+test('the heads-up pings the default role, or the winter role when only per-hazard roles are set', () => {
+  assert.deepEqual(headsUpPingRoles({ default: ['d1'], winter: ['w1'] }), ['d1']);
+  assert.deepEqual(headsUpPingRoles({ winter: ['w1'], heat: ['h1'] }), ['w1']);
+  assert.deepEqual(headsUpPingRoles({ heat: ['h1'] }), []);
+  assert.deepEqual(headsUpPingRoles(['legacy']), ['legacy']);
+  assert.deepEqual(headsUpPingRoles(null), []);
 });

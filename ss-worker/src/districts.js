@@ -66,10 +66,15 @@ export function classifyDistrictText(text) {
   if (!t) return null;
   if (/closed session|board of education/.test(t)) return null;
 
-  if (/(two|2)[\s-]*hours? (late|delay)|delayed (opening|start|arrival)|open(ing)?\s+(two|2) hours late/.test(t)) {
+  // Amounts can have a decimal point ("2.5 hours early" is MCPS's early dismissal), which the
+  // sentence-sized [^.] gaps used to stop at, so an announced early dismissal read as nothing.
+  // Only the amounts schools actually use: "15 minutes late" is a bus, not a delayed opening.
+  const amount = '(?:(?:2|3|2\\.5|two|three|two and a half)[\\s-]*hours?|(?:90|ninety)[\\s-]*minutes?)';
+  const gap = (n) => `(?:[^.]|\\.(?=\\d)){0,${n}}`;
+  if (new RegExp(`${amount}[\\s-]*(late|delay)|delayed (opening|start|arrival)`).test(t)) {
     return 'delayed';
   }
-  if (/(close|closing|dismiss(ing|al)?)[^.]{0,50}\bearly\b|(two|2|three|3)[\s-]*hours? early/.test(t)) {
+  if (new RegExp(`(close|closing|dismiss(ing|al)?)${gap(50)}\\bearly\\b|${amount} early|\\bearly (dismissal|closing|release)\\b`).test(t)) {
     return 'early';
   }
   if (/virtual learning|e-?learning day|asynchronous (instruction|learning)|remote learning day/.test(t)) {

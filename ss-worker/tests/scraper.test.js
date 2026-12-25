@@ -240,3 +240,20 @@ test('a changed status always rewrites the KV copy', async (t) => {
   const cached = JSON.parse(kv.store.get('last_good_scrape'));
   assert.equal(cached.cards[0].title, 'Schools Closed');
 });
+
+test('storm-morning wordings: on time is normal, early closing is early, schools and offices both closed', () => {
+  const key = (title, body = '') => determineStatusKey([{ title, body }]);
+  // HCPSS's all-clear after a storm watch used to read as an unknown alert (red, pinging everyone).
+  assert.equal(key('Schools Open on Time'), 'normal_operations');
+  assert.equal(key('Schools and Offices Open on Time'), 'normal_operations');
+  assert.equal(key('Inclement Weather Update', 'Schools are open on time. After-school activities are canceled.'), 'normal_operations');
+  // ...but an "offices open on time" inside a closure or a delay never makes it normal.
+  assert.equal(key('Schools Closed, Offices Open on Time'), 'schools_closed');
+  assert.equal(key('Schools Open Two Hours Late; Offices Open on Time'), 'schools_open_2_hours_late');
+  assert.equal(key('Inclement Weather Update', 'Schools open two hours late. Offices open on time.'), 'schools_open_2_hours_late');
+  // An early closing is an early dismissal, not a closure.
+  assert.equal(key('Early Closing for Schools'), 'schools_close_3_hours_early');
+  assert.equal(key('Inclement Weather Update', 'There will be an early release today.'), 'schools_close_3_hours_early');
+  assert.equal(key('Schools Closed and Offices Closed'), 'schools_and_offices_closed');
+  assert.equal(key('Schools Closed; Offices Open at 10 a.m.'), 'schools_closed');
+});

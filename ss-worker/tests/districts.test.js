@@ -124,3 +124,17 @@ test('formatDistrictLines renders one labeled line per district', () => {
 test('stripHtml flattens markup and entities', () => {
   assert.equal(stripHtml('<p>Schools&nbsp;closed &amp; offices too</p>'), 'Schools closed & offices too');
 });
+
+test('classifyDistrictText: decimal and spelled-out amounts, early closing, and buses stay buses', () => {
+  // "2.5 hours early" is MCPS's early dismissal; the decimal point used to stop the match.
+  assert.equal(classifyDistrictText('Schools will close 2.5 hours early today'), 'early');
+  assert.equal(classifyDistrictText('MCPS schools will close two and a half hours early'), 'early');
+  assert.equal(classifyDistrictText('Early closing for students today'), 'early');
+  assert.equal(classifyDistrictText('Schools open 90 minutes late'), 'delayed');
+  assert.equal(classifyDistrictText('Schools open 3 hours late'), 'delayed');
+  assert.equal(classifyDistrictText('FCPS: 2-hour delay'), 'delayed');
+  // A late bus is not a delayed opening, and "on time" announces nothing.
+  assert.equal(classifyDistrictText('Buses are running 15 to 20 minutes late this morning'), null);
+  assert.equal(classifyDistrictText('Bus 42 is running one hour late'), null);
+  assert.equal(classifyDistrictText('Schools are open on time today'), null);
+});

@@ -247,16 +247,24 @@ export function alertCardOf(cards) {
 function classifyText(text, strict) {
   const t = String(text || '').toLowerCase();
   if (!t) return null;
-  if (/\bschools? and offices? (are |will be )?closed\b/.test(t)) return 'schools_and_offices_closed';
+  if (/\bschools? and offices? (are |will be )?closed\b/.test(t) ||
+    /\bschools? (are |will be )?closed\b[^.]{0,20}\band offices? (are |will be )?(also )?closed\b/.test(t)) return 'schools_and_offices_closed';
   if (/\bschools? (are |will be |remain |will remain )?closed\b/.test(t)) return 'schools_closed';
   const late = /\b(open|opening|start|starting|begin|beginning)s?\b[^.]{0,40}\b(late|delayed)\b/.test(t) ||
     /\b(\d+|one|two|three|90|ninety)[- ](hours?|minutes?)\s+late\b/.test(t) ||
     /\b(delayed opening|late opening)\b/.test(t);
   if (late) return 'schools_open_2_hours_late';
+  // ("Early Closing" is an early dismissal, not a closure: it has to be caught
+  // before the loose /closing/ fallback below reads it as one.)
   const early = /\b(close|closing|dismiss|dismissing|dismissal)s?\b[^.]{0,40}\bearly\b/.test(t) ||
     /\b(\d+|one|two|three|ninety)[- ](hours?|minutes?)\s+early\b/.test(t) ||
-    /\bearly dismissal\b/.test(t);
+    /\bearly (dismissal|closing|closure|release)\b/.test(t);
   if (early) return 'schools_close_3_hours_early';
+  // "Schools Open on Time" is HCPSS's all-clear after a storm watch: normal
+  // operations, not an unknown alert (a red post that pinged everyone).
+  // Closed, late and early were all ruled out above, so an "offices open on
+  // time" inside a closure or delay notice never gets here.
+  if (/\b(open|opens|opening|operating)\b[^.]{0,30}\bon time\b/.test(t)) return 'normal_operations';
   if (strict) return null;
   if (/\bclosed\b|\bclosing\b|\bclosure\b/.test(t)) return 'schools_closed';
   if (/\blate\b|\bdelay(ed|s)?\b/.test(t)) return 'schools_open_2_hours_late';

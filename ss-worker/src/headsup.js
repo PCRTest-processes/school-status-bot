@@ -190,6 +190,18 @@ export async function clearStaleHeadsUp(env, guildId, todayYmd) {
   return true;
 }
 
+// Who the heads-up pings: the default weather role, or — on a server that only
+// set up per-hazard roles (winter, heat, ...) — the winter role, since a
+// possible closing or delay is a winter-weather call. With neither it pings
+// nobody (it used to with only per-hazard roles set, so the heads-up went out
+// silently on exactly the servers most likely to want it).
+export function headsUpPingRoles(pingRoleIds) {
+  const map = pingRoleIds && typeof pingRoleIds === 'object' ? pingRoleIds : {};
+  if (Array.isArray(map)) return map.filter(Boolean);
+  const pick = (k) => (Array.isArray(map[k]) ? map[k].filter(Boolean) : []);
+  return pick('default').length ? pick('default') : pick('winter');
+}
+
 export async function maybeSendHeadsUp(env) {
   if (!env || !env.STATUS_KV) return { sent: 0 };
   const now = new Date();
@@ -286,9 +298,7 @@ export async function maybeSendHeadsUp(env) {
     // expansion (getEffectiveConfig migrates the legacy flat array into
     // `default`), so the old Array.isArray check never matched and the
     // heads-up never pinged anyone.
-    const pingMap = cfg.ping_role_ids && typeof cfg.ping_role_ids === 'object' ? cfg.ping_role_ids : {};
-    const defaultRoles = Array.isArray(pingMap) ? pingMap : pingMap.default;
-    const roleIds = pingsEnabled && Array.isArray(defaultRoles) ? defaultRoles : [];
+    const roleIds = pingsEnabled ? headsUpPingRoles(cfg.ping_role_ids) : [];
     const content = roleIds.length ? roleIds.map(id => `<@&${id}>`).join(' ') : '';
 
     // The one it replaces (tonight's earlier heads-up, or an older one nothing cleared).
