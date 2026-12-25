@@ -802,17 +802,77 @@ export async function maybePushMemberCheckChange(env, builtStatus, guildId) {
   try {
     if (!env || !env.STATUS_KV || !builtStatus || builtStatus.isOverride || builtStatus.isError) return;
     const config = getEffectiveConfig(await getConfig(env, guildId));
-    // District-primary guilds see their district's announcements — the HCPSS
-    // text comparison below only fits HCPSS views. (The change-only pass does
-    // track district changes, but it needs an HCPSS-side trigger signal.)
-    if (config.primary_district && config.primary_district !== 'hcpss') return;
     const first = builtStatus.payload && Array.isArray(builtStatus.payload.embeds) ? builtStatus.payload.embeds[0] : null;
     const text = first ? (first.description || '') : '';
     if (!text) return;
-    const last = await env.STATUS_KV.get('last_known_status');
-    if (last === null || last === text) return;
-    await doCheckAndPost(env, { source: 'member-check', changeOnly: true });
+    // District-primary guilds see their district's announcements — the HCPSS
+    // text comparison below only fits HCPSS views. (The change-only pass does
+    // track district changes, but it needs an HCPSS-side trigger signal.)
+    if (!config.primary_district || config.primary_district === 'hcpss') {
+      const last = await env.STATUS_KV.get('last_known_status');
+      if (last !== null && last !== text) {
+        // The status itself changed: a new post, with its pings.
+        await doCheckAndPost(env, { source: 'member-check', changeOnly: true });
+        return;
+      }
+    }
+    // Same status, but anything else this check saw that the posted one doesn't
+    // show (a new weather alert, outage numbers, roads, the calendar line):
+    // the posted status is brought up to date in place. No new post, no ping.
+    await maybeRefreshPostedStatus(env, builtStatus, guildId);
   } catch (e) {
     console.error('Member-check change push failed:', e);
+  }
+}
+
+// What a status embed shows, without what only says when it was checked or
+// who sees it (the footer, the timestamp) — so a member's private view and the
+// posted message compare equal when they say the same thing. Pure; exported
+// for tests.
+export function statusEmbedsFingerprint(embeds) {
+  const t = (v) => String(v ?? '').trim();
+  return JSON.stringify((Array.isArray(embeds) ? embeds : []).map(e => ({
+    title: t(e && e.title),
+    url: t(e && e.url),
+    description: t(e && e.description),
+    fields: (e && Array.isArray(e.fields) ? e.fields : []).map(f => [t(f && f.name), t(f && f.value)])
+  })));
+}
+
+// Edits the posted status message when a fresh check shows something it
+// doesn't. Reads the posted message back from Discord to compare (a Discord
+// read, no KV write); edits embeds and buttons only, so its role mentions stay
+// and nobody is pinged again. Returns whether it edited. Never throws.
+export async function maybeRefreshPostedStatus(env, builtStatus, guildId) {
+  try {
+    if (!env || !env.STATUS_KV || !env.DISCORD_BOT_TOKEN || !guildId) return false;
+    if (!builtStatus || builtStatus.isOverride || builtStatus.isError || builtStatus.stale) return false;
+    const [messageId, channelId] = await Promise.all([
+      env.STATUS_KV.get(`last_message_id:${guildId}`),
+      env.STATUS_KV.get(`last_channel_id:${guildId}`)
+    ]);
+    if (!messageId || !channelId) return false;
+    const url = `https://discord.com/api/v10/channels/${channelId}/messages/${messageId}`;
+    const posted = await discordFetch(url, { headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN}` } });
+    if (!posted.ok) return false;   // (deleted, or no access: the next scheduled check reposts)
+    const message = await posted.json();
+    const seen = builtStatus.payload && builtStatus.payload.embeds;
+    if (statusEmbedsFingerprint(message && message.embeds) === statusEmbedsFingerprint(seen)) return false;
+
+    // Rebuilt the way the channel shows it (its own footer, its buttons), from
+    // the check that just ran.
+    const fresh = await buildStatusPayload(env, { includeComponents: true, guildId, checkedAt: new Date() });
+    if (fresh.isError || fresh.isOverride) return false;
+    const resp = await discordFetch(url, {
+      method: 'PATCH',
+      headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ embeds: fresh.payload.embeds, components: fresh.payload.components || [] })
+    });
+    if (!resp.ok) return false;
+    logAction('🔄 A member\'s check saw something new: the posted status was updated in place.', { guildId });
+    return true;
+  } catch (e) {
+    console.error('Posted status refresh failed:', e);
+    return false;
   }
 }
