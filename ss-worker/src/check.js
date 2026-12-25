@@ -18,6 +18,7 @@ import { noSchoolReason } from './session.js';
 import { dispatchVoiceAnnouncement } from './voice.js';
 import { ALL_STATUS_LABELS } from './constants.js';
 import { recordAnalyticsEvent } from './analytics.js';
+import { clearStaleHeadsUp } from './headsup.js';
 
 const MAX_FAILURES_THRESHOLD = 3;
 
@@ -728,6 +729,9 @@ export async function doCheckAndPost(env, options = {}) {
           headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN}` }
         }).catch(() => {});
       }
+      // Last night's heads-up (weather alerts, outages, roads) goes with the old
+      // status: it was never deleted, so it piled up under each morning's post.
+      await clearStaleHeadsUp(env, guildId, formatYmdNY(new Date())).catch(() => {});
 
       await postLog(
         env,

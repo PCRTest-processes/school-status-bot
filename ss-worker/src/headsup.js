@@ -131,6 +131,65 @@ async function buildHeadsUpContext(env, districtId, tomorrowYmd = '') {
 
 // Runs from the per-minute cron on evening quarter-hour ticks; sends at most
 // one post per outlook tier per guild per night. Never throws.
+// --- The heads-up's own message: one at a time, gone once it's old news ---
+//
+// The heads-up is a status post (outlook, weather alerts, outages, roads), and it
+// has to clean up after itself the way the status post does. It used to post a
+// new message for every tier it climbed and never delete anything, so a rough
+// evening left the first heads-up, its escalation update, and both of them
+// still sitting there under the next morning's real status. Now each post
+// replaces the one before it, and the first status post on a later day (the
+// morning it was warning about) removes it.
+//
+// Stored as `ymd|channelId|messageId` under `headsup_msg:<guild>`. The TTL is a
+// backstop only: it lets a key nothing came back for expire on its own instead
+// of costing a delete.
+const HEADS_UP_MSG_TTL_S = 3 * 86400;
+
+export function headsUpMessageValue(ymd, channelId, messageId) {
+  return `${ymd}|${channelId}|${messageId}`;
+}
+
+export function parseHeadsUpMessage(raw) {
+  const parts = String(raw || '').split('|');
+  if (parts.length !== 3 || !/^\d{4}-\d{2}-\d{2}$/.test(parts[0]) || !/^\d+$/.test(parts[1]) || !/^\d+$/.test(parts[2])) return null;
+  return { ymd: parts[0], channelId: parts[1], messageId: parts[2] };
+}
+
+// Deletes a heads-up message. Already gone (404) counts as done. Never throws.
+export async function deleteHeadsUpMessage(env, msg) {
+  if (!msg) return true;
+  try {
+    const resp = await discordFetch(`https://discord.com/api/v10/channels/${msg.channelId}/messages/${msg.messageId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN}` }
+    });
+    if (resp.ok || resp.status === 404) return true;
+    console.error(`Heads-up delete failed (${msg.channelId}/${msg.messageId}): ${resp.status}`);
+    return false;
+  } catch (e) {
+    console.error('Heads-up delete threw:', e);
+    return false;
+  }
+}
+
+// Called after a status post: a heads-up from an earlier evening is old news
+// once the morning's status is up, so it goes. One from tonight stays (an
+// evening scheduled check would otherwise remove the warning it's next to).
+// A read on every status post, a delete only when there's one to remove.
+export async function clearStaleHeadsUp(env, guildId, todayYmd) {
+  if (!env || !env.STATUS_KV || !guildId) return false;
+  const key = `headsup_msg:${guildId}`;
+  const raw = await env.STATUS_KV.get(key);
+  if (!raw) return false;
+  const msg = parseHeadsUpMessage(raw);
+  if (msg && msg.ymd >= todayYmd) return false;
+  // Kept if the delete didn't go through, so the next status post tries again.
+  if (!(await deleteHeadsUpMessage(env, msg))) return false;
+  await env.STATUS_KV.delete(key);
+  return true;
+}
+
 export async function maybeSendHeadsUp(env) {
   if (!env || !env.STATUS_KV) return { sent: 0 };
   const now = new Date();
@@ -232,6 +291,9 @@ export async function maybeSendHeadsUp(env) {
     const roleIds = pingsEnabled && Array.isArray(defaultRoles) ? defaultRoles : [];
     const content = roleIds.length ? roleIds.map(id => `<@&${id}>`).join(' ') : '';
 
+    // The one it replaces (tonight's earlier heads-up, or an older one nothing cleared).
+    const previous = parseHeadsUpMessage(await env.STATUS_KV.get(`headsup_msg:${gid}`));
+
     try {
       const resp = await discordFetch(`https://discord.com/api/v10/channels/${cfg.alert_channel_id}/messages`, {
         method: 'POST',
@@ -247,6 +309,13 @@ export async function maybeSendHeadsUp(env) {
       });
       if (resp.ok) {
         sent++;
+        const posted = await resp.json().catch(() => null);
+        if (posted && posted.id) {
+          await env.STATUS_KV.put(`headsup_msg:${gid}`, headsUpMessageValue(todayYmd, cfg.alert_channel_id, String(posted.id)),
+            { expirationTtl: HEADS_UP_MSG_TTL_S });
+        }
+        // Only now, with the new one up: a failed post never leaves the channel with neither.
+        if (previous && !(posted && String(posted.id) === previous.messageId)) await deleteHeadsUpMessage(env, previous);
         logAction(`🌙 Night-before ${isEscalation ? 'outlook escalation' : 'heads-up'} (${ctx.outlook.level}) posted to <#${cfg.alert_channel_id}>.`, { guildId: gid });
       } else {
         console.error(`Heads-up post failed for guild ${gid}: ${resp.status}`);
