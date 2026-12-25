@@ -139,3 +139,35 @@ test('evening outlook omits tomorrow A/B day when AB day feature is toggled off'
   const outlookText = outlookValues.join('\n');
   assert.ok(!/\*\*(A|B) Day\*\*/.test(outlookText), 'A/B day should not appear when toggled off');
 });
+
+test('calendarDayLine: breaks, half days and workdays, the operating status left alone', async () => {
+  const { calendarDayLine } = await import('../src/embeds.js');
+  assert.equal(calendarDayLine('Schools and offices closed* – Winter Break'), '**No school** · Winter Break\n-# Schools and offices closed');
+  assert.equal(calendarDayLine('Schools closed* – Spring Break'), '**No school** · Spring Break\n-# Schools closed');
+  assert.equal(calendarDayLine('Schools closed for students –Staff Professional Workday'), '**No school for students** · Staff Professional Workday');
+  assert.equal(calendarDayLine('Schools close 3 hours early; No half-day Pre-K/RECC – Staff Professional Learning/Workday'),
+    '**Half day** · Staff Professional Learning/Workday\n-# Schools close 3 hours early; No half-day Pre-K/RECC');
+  assert.match(calendarDayLine('Elementary schools close 3 hours early; No half-day Pre-K/RECC – ES Parent/Teacher Conferences'), /^\*\*Half day \(elementary schools\)\*\*/);
+  assert.equal(calendarDayLine('First day for K-12 students'), 'First day for K-12 students');
+  assert.equal(calendarDayLine(null, 'Thanksgiving'), '**No school** · Thanksgiving');
+  assert.equal(calendarDayLine(null, 'Weekend'), null, 'a weekend needs no line');
+  assert.equal(calendarDayLine(null, ''), null);
+});
+
+test('the status post shows winter break under Normal Operations', async () => {
+  const { buildStatusEmbeds } = await import('../src/embeds.js');
+  const store = new Map([['weather_alerts_cache', '[]'], ['news_signal_cache', JSON.stringify({ at: Date.now(), signal: null })]]);
+  const env = { STATUS_KV: { get: async (k) => store.get(k) ?? null, put: async (k, v) => { store.set(k, v); }, delete: async (k) => { store.delete(k); },
+                             list: async () => ({ keys: [], list_complete: true }) } };
+  const cards = [{ date: 'December 28, 2026', title: 'Normal Operations', body: 'Staff and students report in accordance with the HCPSS calendar.' }];
+  const embeds = await buildStatusEmbeds(env, 'School Status', cards, {}, null, 'g1', new Date('2026-12-28T15:00:00Z'));
+  assert.match(embeds[0].description, /Normal Operations/, 'the status stays what HCPSS says');
+  const field = (embeds[0].fields || []).find(f => f.name === 'Today on the School Calendar');
+  assert.ok(field, JSON.stringify(embeds[0].fields));
+  assert.equal(field.value, '**No school** · Winter Break\n-# Schools closed');
+  assert.equal(embeds[0].fields[0], field, 'first, right under the status');
+  // A server's own calendar entry wins over the built-in one.
+  store.set('calendar_event:g1:2026-12-28', 'Schools close 3 hours early – Snow makeup half day');
+  const again = await buildStatusEmbeds(env, 'School Status', cards, {}, null, 'g1', new Date('2026-12-28T15:00:00Z'));
+  assert.match(again[0].fields[0].value, /^\*\*Half day\*\* · Snow makeup half day/);
+});

@@ -28,6 +28,7 @@ import { getChartIncidents, formatRoadLines } from './roads.js';
 import { getNewsSignal, crossCheckMismatch } from './crosscheck.js';
 import { getConfig, getEffectiveConfig, getActiveOverride } from './config.js';
 import { getCalendarEvent } from './calendar.js';
+import { getSessionInfo, calendarEventClosesSchools } from './session.js';
 import { getStatusHistory } from './history.js';
 import { computeSnowDayBudget, formatSnowDayBudgetLines } from './snowbudget.js';
 import { getABDay, formatABDayLine, getClosureDates } from './abday.js';
@@ -256,6 +257,48 @@ export function enforceMessageBudget(embeds) {
   return list;
 }
 
+// --- Today on the school calendar ---
+//
+// The status page only ever reports operations: on a scheduled day off (winter
+// break, a teacher workday) it still reads Normal Operations, and a calendar
+// half day isn't on it at all. The status stays exactly what HCPSS posts; this
+// line underneath says what kind of day it is. Pure; exported for tests.
+//   eventText: the calendar entry for the day (the server's own, or HCPSS's)
+//   sessionReason: getSessionInfo's reason when there's no entry (a holiday, summer)
+export function calendarDayLine(eventText, sessionReason = '') {
+  const text = String(eventText || '').replace(/\*/g, '').replace(/\s+/g, ' ').trim();
+  if (text) {
+    // HCPSS writes "What happens – Why" ("Schools closed – Winter Break").
+    const [what, ...why] = text.split(/\s+[–—-]\s*/);
+    const reason = why.join(' – ').trim();
+    if (calendarEventClosesSchools(text)) {
+      const forStudents = /for students/i.test(what);
+      const offices = /offices/i.test(what);
+      const head = forStudents ? '**No school for students**' : '**No school**';
+      const note = forStudents ? '' : offices ? 'Schools and offices closed' : 'Schools closed';
+      return `${head}${reason ? ` · ${reason}` : ''}${note ? `\n-# ${note}` : ''}`;
+    }
+    if (/close[s]? \d+ hours? early|early dismissal|half[- ]day/i.test(what) && !/^no half-day/i.test(what)) {
+      const elementary = /^elementary/i.test(what);
+      return `**Half day${elementary ? ' (elementary schools)' : ''}**${reason ? ` · ${reason}` : ''}\n-# ${what}`;
+    }
+    return text;
+  }
+  const r = String(sessionReason || '').trim();
+  if (r && r !== 'Weekend') return `**No school** · ${r}`;
+  return null;
+}
+
+async function todayCalendarLine(env, guildId, ymd) {
+  let event = null;
+  if (env && env.STATUS_KV) {
+    try { event = await getCalendarEvent(env, guildId, ymd); } catch {}
+  }
+  if (!event) event = SCHOOL_CALENDAR_EVENTS[ymd] || null;
+  const session = getSessionInfo(ymd, 'hcpss');
+  return calendarDayLine(event, session.inSession ? '' : session.reason);
+}
+
 export async function buildStatusEmbeds(env, footer = 'School Status', cards = null, config = null, staleInfo = null, guildId = '', checkedAtOverride = null) {
   const checkedAt = checkedAtOverride instanceof Date ? checkedAtOverride : new Date();
   if (!cards) {
@@ -276,8 +319,8 @@ export async function buildStatusEmbeds(env, footer = 'School Status', cards = n
     outdatedWarning = `⚠️ **Status is outdated** — HCPSS shows ${dateInfo.display} but today is ${formatStatusDate(checkedAt)}.`;
   }
 
-  // The embed always mirrors the website exactly; calendar events are only
-  // shown via /calendar and the control panel, never in the status embed.
+  // The description always mirrors the website exactly; what the school
+  // calendar says about today goes in its own field below (calendarDayLine).
   let desc = assembleDescription(cards);
 
   if (staleInfo && staleInfo.staleAt) {
@@ -293,6 +336,15 @@ export async function buildStatusEmbeds(env, footer = 'School Status', cards = n
   const thumbnailUrl = getStatusThumbnail(statusKey);
 
   const embeds = splitEmbeds(`HCPSS Status for ${primaryDate}`, desc, HCPSS_URL, color, customFooter, checkedAt, thumbnailUrl).slice(0, MAX_EMBEDS);
+
+  // Today on the school calendar (a half day, a break): first, right under the
+  // status it explains. The status itself stays HCPSS's own.
+  if (embeds[0]) {
+    try {
+      const todayLine = await todayCalendarLine(env, guildId, realTodayYmd);
+      if (todayLine) addField(embeds[0], 'Today on the School Calendar', todayLine);
+    } catch {}
+  }
 
   // A/B day rotation — shows which letter day it is. Snow days and closures
   // freeze the rotation so the letter doesn't advance when school is cancelled.
