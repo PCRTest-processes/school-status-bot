@@ -275,6 +275,12 @@ export async function getCachedWeatherAlerts(env, zone = DEFAULT_NWS_ZONE) {
 // frequent checks and Check-again clicks don't hammer the NWS API.
 // Any failure returns [] — weather context is never allowed to break a status post.
 export async function getActiveWeatherAlerts(env, zone = DEFAULT_NWS_ZONE) {
+  return (await readActiveWeatherAlerts(env, zone)) || [];
+}
+
+// The same, but null when the alerts couldn't be read: "no alerts" and "don't
+// know" differ for whoever deletes a notice because its alert is gone.
+export async function readActiveWeatherAlerts(env, zone = DEFAULT_NWS_ZONE) {
   // The default zone keeps the legacy cache key (the panel reads it directly).
   const cacheKey = zone === DEFAULT_NWS_ZONE ? WEATHER_CACHE_KEY : `${WEATHER_CACHE_KEY}:${zone}`;
   if (env && env.STATUS_KV) {
@@ -296,7 +302,8 @@ export async function getActiveWeatherAlerts(env, zone = DEFAULT_NWS_ZONE) {
     });
     if (!r.ok) throw new Error('NWS fetch failed ' + r.status);
     const data = await r.json();
-    const alerts = summarizeWeatherAlerts(data && data.features);
+    if (!data || !Array.isArray(data.features)) return null;
+    const alerts = summarizeWeatherAlerts(data.features);
     // Only cache when there ARE active alerts. Callers are clock-gated, so a
     // quiet zone costs a few NWS fetches per hour and zero KV writes — the
     // old always-write-with-TTL pattern spent ~144 writes/day per zone
@@ -309,6 +316,6 @@ export async function getActiveWeatherAlerts(env, zone = DEFAULT_NWS_ZONE) {
     }
     return alerts;
   } catch {
-    return [];
+    return null;
   }
 }

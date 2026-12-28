@@ -26,6 +26,7 @@ function guildKeys(guildId) {
     `decision_watch:${guildId}`,
     `last_digest_day:${guildId}`,
     `last_headsup_day:${guildId}`,
+    `headsup_msg:${guildId}`,
     `last_sched_slot:${guildId}`,
     `greeter_last_run_date:${guildId}`,
     `greeted_users:${guildId}`,
@@ -56,6 +57,7 @@ function guildPrefixes(guildId) {
   return [
     `calendar_event:${guildId}:`,
     `greeted:${guildId}:`,
+    `status_msg:${guildId}:`,
     `dank_applied:${guildId}:`,
     `staffapp_applied:${guildId}:`,
     `social_hook:${guildId}:`,

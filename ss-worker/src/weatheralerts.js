@@ -13,8 +13,9 @@
 import { getEasternTimeStr } from './timeutil.js';
 import { getConfig, getEffectiveConfig } from './config.js';
 import { getDistrictMeta } from './districts.js';
-import { getActiveWeatherAlerts, isSchoolImpactIssuance, isEmergencyAlert, DEFAULT_NWS_ZONE, WINTER_EVENT_RE, HEAT_EVENT_RE, PING_TORNADO_RE, PING_FLOOD_RE, PING_STORM_RE } from './weather.js';
+import { getActiveWeatherAlerts, readActiveWeatherAlerts, isSchoolImpactIssuance, isEmergencyAlert, DEFAULT_NWS_ZONE, WINTER_EVENT_RE, HEAT_EVENT_RE, PING_TORNADO_RE, PING_FLOOD_RE, PING_STORM_RE } from './weather.js';
 import { discordFetch } from './discord.js';
+import { clearOldStorageStatus } from './statusmsgs.js';
 import { logAction, logActionError } from './actionlog.js';
 import { dispatchVoiceAnnouncement } from './voice.js';
 
@@ -61,6 +62,7 @@ function seenEntry(value) {
   if (value && typeof value === 'object' && Number(value.until) > 0) {
     const entry = { until: Number(value.until), msgs: [] };
     if (value.tier === 'e' || value.tier === 'r') entry.tier = value.tier;
+    if (value.gone) entry.gone = true;
     for (const m of Array.isArray(value.msgs) ? value.msgs : []) {
       if (m && m.m && m.c) entry.msgs.push({ m: String(m.m), c: String(m.c) });
     }
@@ -689,6 +691,38 @@ async function removeExpiredNotices(env, expired, updatedSeen) {
   return { deleted };
 }
 
+// NWS often ends an alert before the time it first gave: it cancels it, or a
+// watch turns into an advisory (a High Wind Watch until 6 PM became a Wind
+// Advisory that morning, and its notice stayed up all day). Moves the entries
+// whose alert is no longer active from `updatedSeen` to the returned list, on
+// the second pass in a row it's missing, since a product being replaced can be
+// absent for a moment. `active` is null when NWS couldn't be read: then nothing
+// is touched. Exported for tests.
+export function takeEndedEarly(updatedSeen, active, nowMs) {
+  const ended = [];
+  let changed = false;
+  if (!Array.isArray(active)) return { ended, changed };
+  const names = new Set(active.map(a => a && a.event));
+  for (const [event, entry] of Object.entries(updatedSeen)) {
+    if (!entry.msgs || !entry.msgs.length) continue;
+    if (names.has(event)) {
+      if (entry.gone) {
+        delete entry.gone;
+        changed = true;
+      }
+    } else if (entry.gone) {
+      // `until` in the past, so one that won't delete is retried next pass.
+      ended.push({ event, until: Math.min(entry.until, nowMs), msgs: entry.msgs });
+      delete updatedSeen[event];
+      changed = true;
+    } else {
+      entry.gone = true;
+      changed = true;
+    }
+  }
+  return { ended, changed };
+}
+
 // Runs from the per-minute cron. Deletes each guild's issuance notices whose
 // alert has ended. Never throws.
 export async function maybeCleanupExpiredAlertNotices(env, now = new Date()) {
@@ -698,9 +732,11 @@ export async function maybeCleanupExpiredAlertNotices(env, now = new Date()) {
   const guildIds = await readGuildIds(env);
   const nowMs = now.getTime();
   let deleted = 0;
+  const activeByZone = new Map();
 
   for (const gid of guildIds) {
     try {
+      await clearOldStorageStatus(env, gid);
       const raw = await env.STATUS_KV.get(`nws_alerts_seen:${gid}`);
       if (!raw) continue;
       let seen = {};
@@ -712,7 +748,15 @@ export async function maybeCleanupExpiredAlertNotices(env, now = new Date()) {
 
       // An empty alert list makes this a pure "what aged out?" query.
       const { updatedSeen, expired } = pickNewAlerts([], seen, nowMs);
-      if (!expired.length) continue;
+      if (Object.values(updatedSeen).some(e => e.msgs.length)) {
+        const cfg = getEffectiveConfig(await getConfig(env, gid));
+        const meta = cfg.primary_district && cfg.primary_district !== 'hcpss' ? getDistrictMeta(cfg.primary_district) : null;
+        const zone = meta && meta.nwsZone ? meta.nwsZone : DEFAULT_NWS_ZONE;
+        if (!activeByZone.has(zone)) activeByZone.set(zone, await readActiveWeatherAlerts(env, zone));
+        const early = takeEndedEarly(updatedSeen, activeByZone.get(zone), nowMs);
+        expired.push(...early.ended);
+        if (!expired.length && !early.changed) continue;
+      } else if (!expired.length) continue;
 
       // Puts anything it couldn't delete back into updatedSeen, so the write
       // below never loses a message id.

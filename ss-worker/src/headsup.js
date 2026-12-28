@@ -25,6 +25,7 @@ import { getCountyOutagePicture } from './outages.js';
 import { getChartIncidents, formatRoadLines } from './roads.js';
 import { getStatusCards, determineStatusKey, alertCardOf, statusDateInfo, HCPSS_URL } from './scraper.js';
 import { getConfig, getEffectiveConfig } from './config.js';
+import { trackOldMessage } from './statusmsgs.js';
 import { discordFetch } from './discord.js';
 import { logAction } from './actionlog.js';
 import { noSchoolReason, addDaysYmd } from './session.js';
@@ -325,7 +326,10 @@ export async function maybeSendHeadsUp(env) {
             { expirationTtl: HEADS_UP_MSG_TTL_S });
         }
         // Only now, with the new one up: a failed post never leaves the channel with neither.
-        if (previous && !(posted && String(posted.id) === previous.messageId)) await deleteHeadsUpMessage(env, previous);
+        if (previous && !(posted && String(posted.id) === previous.messageId) && !(await deleteHeadsUpMessage(env, previous))) {
+          // Its record now names the new one: the next status post takes this one down.
+          await trackOldMessage(env, gid, previous.channelId, previous.messageId);
+        }
         logAction(`🌙 Night-before ${isEscalation ? 'outlook escalation' : 'heads-up'} (${ctx.outlook.level}) posted to <#${cfg.alert_channel_id}>.`, { guildId: gid });
       } else {
         console.error(`Heads-up post failed for guild ${gid}: ${resp.status}`);

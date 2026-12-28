@@ -14,6 +14,7 @@ import {
 } from './districts.js';
 import { getStatusCards, determineStatusKey, HCPSS_URL } from './scraper.js';
 import { getConfig, getEffectiveConfig } from './config.js';
+import { trackOldMessage } from './statusmsgs.js';
 import { discordFetch } from './discord.js';
 import { logAction } from './actionlog.js';
 import { noSchoolReason } from './session.js';
@@ -205,6 +206,9 @@ export async function maybeUpdateDecisionWatch(env) {
         continue;
       }
       const posted = await resp.json();
+      // An earlier morning's board that wouldn't delete: its record is replaced
+      // here, so the next status post takes it down.
+      if (board && board.ymd !== todayYmd) await trackOldMessage(env, gid, board.channelId, board.messageId);
       await env.STATUS_KV.put(boardKey(gid), JSON.stringify({
         ymd: todayYmd,
         channelId: cfg.alert_channel_id,

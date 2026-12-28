@@ -19,6 +19,7 @@ import { dispatchVoiceAnnouncement } from './voice.js';
 import { ALL_STATUS_LABELS } from './constants.js';
 import { recordAnalyticsEvent } from './analytics.js';
 import { clearStaleHeadsUp } from './headsup.js';
+import { replaceStatusMessage } from './statusmsgs.js';
 
 const MAX_FAILURES_THRESHOLD = 3;
 
@@ -716,19 +717,7 @@ export async function doCheckAndPost(env, options = {}) {
       const postedMessage = await postResult.json();
       postedMessageId = postedMessage.id;
 
-      const previousMessageId = await env.STATUS_KV.get(`last_message_id:${guildId}`);
-      const previousChannelId = await env.STATUS_KV.get(`last_channel_id:${guildId}`);
-
-      await env.STATUS_KV.put(`last_message_id:${guildId}`, postedMessageId);
-      await env.STATUS_KV.put(`last_channel_id:${guildId}`, channelId);
-
-      if (previousMessageId && previousMessageId !== postedMessageId) {
-        const deleteChannelId = previousChannelId || channelId;
-        await discordFetch(`https://discord.com/api/v10/channels/${deleteChannelId}/messages/${previousMessageId}`, {
-          method: 'DELETE',
-          headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN}` }
-        }).catch(() => {});
-      }
+      await replaceStatusMessage(env, guildId, channelId, postedMessageId);
       // Last night's heads-up (weather alerts, outages, roads) goes with the old
       // status: it was never deleted, so it piled up under each morning's post.
       await clearStaleHeadsUp(env, guildId, formatYmdNY(new Date())).catch(() => {});

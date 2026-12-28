@@ -80,6 +80,16 @@ registration**, `wrangler deploy`).
 - `src/check.js` — core check-and-post loop (`doCheckAndPost`): schedule
   matching, storm mode (15-min ticks, 4:30–7:30 AM + 10 AM–2 PM ET),
   conversion watch (7:45–9:30 when a delay is announced), posting, history.
+- `src/statusmsgs.js` — takes down the status message a new one replaces.
+  Every post is tracked under `status_msg:<guild>:<message>` until Discord
+  says it's gone (200 or 404), so a failed delete is tried again at the next
+  post, and checks at the same moment end up as one message.
+  **Every entry point must call `initEnv(env)` first, the Workflow included.**
+  `stormworkflow.js` didn't: the storm watchdog read and wrote the old KV while
+  everything else used D1, so each side only knew its own last message and two
+  statuses stayed up (2026-12-28, 10:01 and 10:46 AM). It now shares D1, and
+  posts only when the status changed (`changeOnly`).
+  `clearOldStorageStatus` takes down what it had left behind.
 - `src/embeds.js` — builds status embeds (HCPSS scraper or district source),
   layering optional context fields (weather, snowfall, outages, roads,
   districts, outlook, cross-check, snow-day budget). The live storm sections
@@ -134,6 +144,10 @@ registration**, `wrangler deploy`).
   4:45, four minutes before cleanup would have taken it. Both writers now go
   through `removeExpiredNotices`, which also puts back anything it could not
   delete so the next pass retries instead of losing the id.
+  A notice also goes when its alert ends early (`takeEndedEarly`): NWS replaced
+  a High Wind Watch with an advisory hours before the watch's own end time. It
+  has to be missing on two cleanup passes in a row, and a pass where NWS can't
+  be read (`readActiveWeatherAlerts` returns null) counts for nothing.
   Inside that scan sits a second tier: `isEmergencyAlert` (`weather.js`) picks
   out the act-now alerts and posts them as their own `@everyone` message
   instead of riding the routine notice. **The line is NWS's own, not a list
