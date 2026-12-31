@@ -8,10 +8,10 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "eslint": "^10.7.0"
+    "eslint": "^10.17.0"
   },
   "dependencies": {
-    "@cloudflare/puppeteer": "^2.0.1",
+    "@cloudflare/puppeteer": "^3.0.0",
     "upng-js": "^2.1.0"
   }
 }
